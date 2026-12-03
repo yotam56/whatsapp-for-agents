@@ -39,7 +39,9 @@ Wake Grok Bot from a personal WhatsApp Web session and reply to the incoming cha
 
 ## What to expect
 
-Browser detection targets under a second on a healthy local browser. The full reply also depends on Grok Bot starting its routine, generating a reply, and sending it. Measure the full path on your account before relying on a five-second reply.
+Browser detection targets under a second on a healthy local browser. Run `whatsapp-for-agents --env-file .env.web web-status` to see milliseconds from detection to webhook acceptance and to the verified reply. For the full measurement, also time from when a message is sent on the other device. Grok Bot startup and generation can add several seconds independently of the watcher.
+
+Only a new incoming message with visible text in an approved chat starts a Grok Bot run. Idle scans, startup history, duplicates, and outgoing messages use zero model tokens. The durable queue dispatches up to four webhook requests in parallel across different chats. Each chat waits for a verified reply or `web-complete` before its next event starts. Update an existing Grok Bot routine to the current prompt when upgrading.
 
 The watcher covers approved chats that have an open tab and a visible live message history. Chats without a tab, history that is no longer rendered, and WhatsApp UI changes can prevent delivery. The agent uses visible text; check the official app for collapsed messages or attachments. An uncertain send is held for human review. Use `web-status` to inspect events. After reviewing a held reply in WhatsApp, run `web-resolve EVENT_ID` to release the chat without resending. Review WhatsApp’s terms for your account and use this browser workflow only where authorized. [WhatsApp Terms](https://www.whatsapp.com/legal/terms-of-service)
 

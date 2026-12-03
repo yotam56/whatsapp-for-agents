@@ -11,7 +11,8 @@ const help = `Usage: whatsapp-for-agents [--env-file FILE] COMMAND
   web-read ID          Read the exact incoming message for an event.
   web-reply ID         Reply with UTF-8 text from standard input.
   web-status           Inspect recent browser events.
-  web-resolve ID       Release a reviewed uncertain reply without resending.
+  web-complete ID      Complete an active event without replying.
+  web-resolve ID       Release a reviewed event without resending.
   preview              Print a notification read from standard input.
   grokbot              Send a notification from standard input to a Grok Bot routine.
   serve                Receive signed WhatsApp Cloud API events and wake Grok Bot.
@@ -58,10 +59,10 @@ async function run(args) {
     }
     return;
   }
-  const webCommands = ['web-list', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve'];
+  const webCommands = ['web-list', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve', 'web-complete'];
   if (webCommands.includes(command)) {
-    const needsId = command === 'web-read' || command === 'web-reply';
-    if (args.length !== ((needsId || command === 'web-resolve') ? 2 : 1)) throw new Error('Invalid browser command arguments.');
+    const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete'].includes(command);
+    if (args.length !== (needsId ? 2 : 1)) throw new Error('Invalid browser command arguments.');
     const { runWeb } = await import('../src/web.js');
     await runWeb(command, id, process.env, configuredSender, async () => {
       if (stdin.isTTY) throw new Error('Pipe a reply to standard input.');
