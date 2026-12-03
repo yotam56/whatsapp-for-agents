@@ -47,9 +47,11 @@ The watcher covers approved chats that have an open tab and a visible live messa
 
 ## Opt-in single-tab mode
 
-Set `WHATSAPP_WEB_SCOPE=all`, keep exactly one WhatsApp Web tab open, and open a conversation to establish the starting view. The watcher checks the current conversation and opens changed sidebar rows that expose one exact chat ID. It verifies the conversation identity, captures newly visible messages, and returns to the previous chat. A burst in one chat waits about two seconds for more messages, with a four-second cap. Other chats can dispatch independently.
+Set `WHATSAPP_WEB_SCOPE=all`, keep exactly one WhatsApp Web tab open, and open a conversation to establish the starting view. The watcher checks the current conversation and uses changed sidebar rows as navigation hints. It verifies the open conversation from structured phone or chat-ID evidence, captures newly visible messages, and returns to the previous chat. Bare message IDs are deduplicated within their verified chat. A burst in one chat waits about two seconds for more messages, with a four-second cap. Other chats can dispatch independently.
 
-This is a browser-based mode with limited coverage. Chat rows outside the rendered sidebar, rows without exact IDs, and missing message history can cause missed events. Opening a conversation may affect its read state. Verify the mode on your account before retiring a working watcher. `web-status` in all-chats mode shows coverage faults, heartbeat, reply settings, latest event per chat, and timings. The watcher also posts a rate-limited `whatsapp.fault` webhook. Filter the Grok Bot reply routine to `whatsapp.message.received` so diagnostic events use no model tokens.
+This is a browser-based mode with limited coverage. It skips ambiguous sidebar rows and conversations whose identity cannot be verified. Groups require a stable group ID exposed by the browser. A group subject or participant number cannot identify the group. Opening a conversation may affect its read state. Verify the mode on your account before retiring a working watcher.
+
+Run `whatsapp-for-agents --env-file .env.web web-doctor` to inspect login state, visible row counts, masked IDs, and the open chat’s bubble format. This command never opens chat details or clicks controls. A bare-ID chat may report that identity is unavailable until the watcher opens and verifies its contact information. `web-status` in all-chats mode shows coverage faults, heartbeat, reply settings, latest event per chat, and timings. Filter the Grok Bot reply routine to `whatsapp.message.received` so rate-limited `whatsapp.fault` events use no model tokens.
 
 | Setting | Effect |
 | --- | --- |
