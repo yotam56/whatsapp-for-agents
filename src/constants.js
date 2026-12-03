@@ -30,3 +30,16 @@ export const CHROME_RELAUNCH_MIN_MS = 5 * SECOND;
 export const CHROME_RELAUNCH_MAX_MS = 5 * MINUTE;
 export const HISTORY_DEFAULT_LIMIT = 20;
 export const HISTORY_MAX_LIMIT = 100;
+
+// WhatsApp Web engine.
+export const CDP_CONNECT_TIMEOUT_MS = 2500;
+export const CDP_CALL_TIMEOUT_MS = 2 * SECOND;
+export const CDP_LONG_CALL_TIMEOUT_MS = 30 * SECOND; // send phases and history loading
+export const LOAD_EARLIER_MAX_CALLS = 10;
+export const LISTENER_HEARTBEAT_MS = 5 * SECOND;
+export const LISTENER_STALE_MS = 15 * SECOND; // three missed heartbeats: re-install
+export const CHAT_OPEN_WAIT_MS = 3 * SECOND; // opened chat must become active within this
+export const COMPOSER_READY_MS = 1500; // typed draft must show and Send enable within this
+export const SEND_CONFIRM_MS = 10 * SECOND; // own message must appear in the store within this
+export const ENGINE_POLL_MS = 100;
+export const SEND_CONFIRM_POLL_MS = 250;
