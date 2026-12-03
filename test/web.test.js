@@ -1,11 +1,47 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { sendReply } from '../src/web-browser.js';
-import { openWebInbox, recordSnapshot } from '../src/web.js';
+import { claimDelivery, openWebInbox, recordSnapshot, webStatus } from '../src/web.js';
 
 const chat = 'fixture@c.us';
 const msg = (id, outgoing = false, text = 'fixture') => ({ chat, id, outgoing, text });
 const snapshot = (...messages) => ({ chat, messages });
+
+test('existing inbox keeps reply state and reports timing only for measured events', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-web-timing-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'events.sqlite');
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`
+    CREATE TABLE web_events (
+      seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, chat TEXT NOT NULL,
+      message_id TEXT NOT NULL, received_at TEXT NOT NULL,
+      delivery TEXT NOT NULL DEFAULT 'pending', attempted_at INTEGER,
+      reply TEXT NOT NULL DEFAULT 'ready', reply_started_at INTEGER
+    );
+    INSERT INTO web_events (id, chat, message_id, received_at, delivery, reply)
+    VALUES ('old-event', 'fixture@c.us', 'incoming', '2026-12-03T10:00:00.000Z', 'accepted', 'sent');
+  `);
+  legacy.close();
+  const db = openWebInbox(file);
+  try {
+    const [existing] = webStatus(db);
+    assert.equal(existing.reply, 'sent');
+    assert.equal(existing.detected_to_reply_ms, null);
+    const detected = Date.parse(existing.received_at);
+    db.prepare('UPDATE web_events SET webhook_accepted_at = ?, reply_verified_at = ?')
+      .run(detected + 175, detected + 2175);
+    const [measured] = webStatus(db);
+    assert.equal(measured.detected_to_webhook_ms, 175);
+    assert.equal(measured.detected_to_reply_ms, 2175);
+  } finally {
+    db.close();
+  }
+});
 
 test('baseline, reconnect overlap, duplicates, and outgoing bubbles', (t) => {
   const db = openWebInbox(':memory:');
@@ -15,10 +51,29 @@ test('baseline, reconnect overlap, duplicates, and outgoing bubbles', (t) => {
   assert.equal(count(), 0);
   recordSnapshot(db, snapshot(msg('unrelated-history')));
   assert.equal(count(), 0);
-  const live = snapshot(msg('old'), msg('new-a'), msg('sent', true), msg('new-b'));
+  const live = snapshot(msg('old'), msg('new-a'), msg('sent', true), msg('attachment', false, null), msg('new-b'));
   recordSnapshot(db, live);
   recordSnapshot(db, live);
   assert.equal(count(), 2);
+});
+
+test('independent chats can dispatch together and each chat stays in order', (t) => {
+  const db = openWebInbox(':memory:');
+  t.after(() => db.close());
+  const otherChat = 'another@c.us';
+  recordSnapshot(db, snapshot(msg('baseline')));
+  recordSnapshot(db, { chat: otherChat, messages: [msg('other-baseline')] });
+  recordSnapshot(db, snapshot(msg('baseline'), msg('first'), msg('second')));
+  recordSnapshot(db, { chat: otherChat, messages: [msg('other-baseline'), msg('other-first')] });
+  const first = claimDelivery(db);
+  assert.equal(first.chat, chat);
+  assert.equal(claimDelivery(db).chat, otherChat);
+  assert.equal(claimDelivery(db), undefined);
+  db.prepare("UPDATE web_events SET delivery = 'accepted' WHERE id = ?").run(first.id);
+  assert.equal(claimDelivery(db), undefined, 'webhook acknowledgement alone does not release the chat');
+  db.prepare("UPDATE web_events SET reply = 'skipped' WHERE id = ?").run(first.id);
+  assert.equal(claimDelivery(db).chat, chat);
+  assert.equal(claimDelivery(db), undefined);
 });
 
 test('reply refuses a changed chat before touching the browser', async () => {

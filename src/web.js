@@ -13,21 +13,46 @@ export function openWebInbox(path) {
     closeSync(openSync(path, 'a', 0o600));
   }
   const db = new DatabaseSync(path);
-  db.exec(`
-    PRAGMA busy_timeout = 1000;
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = FULL;
-    CREATE TABLE IF NOT EXISTS seen (
-      message_id TEXT PRIMARY KEY, chat TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS web_events (
-      seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, chat TEXT NOT NULL,
-      message_id TEXT NOT NULL, received_at TEXT NOT NULL,
-      delivery TEXT NOT NULL DEFAULT 'pending', attempted_at INTEGER,
-      reply TEXT NOT NULL DEFAULT 'ready', reply_started_at INTEGER
-    );
-  `);
-  return db;
+  try {
+    db.exec(`
+      PRAGMA busy_timeout = 1000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS seen (
+        message_id TEXT PRIMARY KEY, chat TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS web_events (
+        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, chat TEXT NOT NULL,
+        message_id TEXT NOT NULL, received_at TEXT NOT NULL,
+        delivery TEXT NOT NULL DEFAULT 'pending', attempted_at INTEGER,
+        reply TEXT NOT NULL DEFAULT 'ready', reply_started_at INTEGER,
+        webhook_accepted_at INTEGER, reply_verified_at INTEGER
+      );
+    `);
+    const columns = new Set(db.prepare('PRAGMA table_info(web_events)').all().map(column => column.name));
+    if (!columns.has('webhook_accepted_at')) db.exec('ALTER TABLE web_events ADD COLUMN webhook_accepted_at INTEGER');
+    if (!columns.has('reply_verified_at')) db.exec('ALTER TABLE web_events ADD COLUMN reply_verified_at INTEGER');
+    db.exec('COMMIT');
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+export function webStatus(db) {
+  return db.prepare(`
+    SELECT id, received_at, delivery, reply, webhook_accepted_at, reply_verified_at
+    FROM web_events ORDER BY seq DESC LIMIT 20
+  `).all().map(({ webhook_accepted_at, reply_verified_at, ...event }) => {
+    const detected = Date.parse(event.received_at);
+    return {
+      ...event,
+      detected_to_webhook_ms: webhook_accepted_at === null ? null : webhook_accepted_at - detected,
+      detected_to_reply_ms: reply_verified_at === null ? null : reply_verified_at - detected,
+    };
+  });
 }
 
 export function recordSnapshot(db, snapshot, now = new Date()) {
@@ -43,7 +68,7 @@ export function recordSnapshot(db, snapshot, now = new Date()) {
     if (!initialized || anchor >= 0) {
       for (const [index, message] of snapshot.messages.entries()) {
         if (!insert.run(message.id, snapshot.chat).changes || !initialized ||
-          index <= anchor || message.outgoing) continue;
+          index <= anchor || message.outgoing || !message.text?.trim()) continue;
         const id = createHash('sha256').update(message.id).digest('hex');
         enqueue.run(id, snapshot.chat, message.id, now.toISOString());
       }
@@ -55,14 +80,22 @@ export function recordSnapshot(db, snapshot, now = new Date()) {
   }
 }
 
-function claimDelivery(db) {
+export function claimDelivery(db) {
   db.prepare("UPDATE web_events SET delivery = 'held' WHERE delivery = 'sending' AND attempted_at <= ?")
     .run(Date.now() - 30_000);
   return db.prepare(`
     UPDATE web_events SET delivery = 'sending', attempted_at = ?
-    WHERE seq = (SELECT seq FROM web_events WHERE delivery = 'pending' ORDER BY seq LIMIT 1)
-      AND NOT EXISTS (SELECT 1 FROM web_events WHERE delivery = 'sending')
-    RETURNING id, received_at AS receivedAt, attempted_at AS attemptedAt
+    WHERE seq = (
+      SELECT pending.seq FROM web_events AS pending
+      WHERE pending.delivery = 'pending'
+        AND NOT EXISTS (
+          SELECT 1 FROM web_events AS active WHERE active.chat = pending.chat
+            AND (active.delivery = 'sending' OR (active.delivery IN ('accepted', 'held')
+              AND active.reply IN ('ready', 'preparing', 'sending', 'unknown')))
+        )
+      ORDER BY pending.seq LIMIT 1
+    ) AND (SELECT count(*) FROM web_events WHERE delivery = 'sending') < 4
+    RETURNING id, chat, received_at AS receivedAt, attempted_at AS attemptedAt
   `).get(Date.now());
 }
 
@@ -89,32 +122,39 @@ export async function runWeb(command, id, env, sender, readText) {
       .run(Date.now() - 30_000);
     if (command === 'web-watch') {
       const send = sender();
-      let delivering;
+      const delivering = new Set();
       let fault = false;
       let stopping = false;
       const stop = () => { stopping = true; };
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
-      async function drain() {
-        while (!stopping) {
+      async function deliver(event) {
+        let state = 'accepted';
+        if (allowed.has(event.chat)) {
+          try { await send(notificationFrom(event)); } catch { state = 'held'; }
+        } else {
+          state = 'held';
+        }
+        db.prepare(`
+          UPDATE web_events SET delivery = ?, webhook_accepted_at = ?
+          WHERE id = ? AND attempted_at = ? AND delivery = 'sending'
+        `).run(state, state === 'accepted' ? Date.now() : null, event.id, event.attemptedAt);
+        if (state === 'held') console.error(`Webhook delivery held for ${event.id}.`);
+      }
+      function wake() {
+        while (!stopping && delivering.size < 4) {
           const event = claimDelivery(db);
           if (!event) return;
-          let state = 'accepted';
-          try { await send(notificationFrom(event)); } catch { state = 'held'; }
-          db.prepare("UPDATE web_events SET delivery = ? WHERE id = ? AND attempted_at = ? AND delivery = 'sending'")
-            .run(state, event.id, event.attemptedAt);
-          if (state === 'held') console.error(`Webhook delivery held for ${event.id}.`);
+          const active = deliver(event).catch(() => console.error('Could not update webhook delivery.'))
+            .finally(() => { delivering.delete(active); });
+          delivering.add(active);
         }
       }
       try {
         console.log('Watching approved WhatsApp Web chats.');
         while (!stopping) {
-          const wake = () => {
-            delivering ??= drain().catch(() => console.error('Could not update webhook delivery.'))
-              .finally(() => { delivering = undefined; });
-          };
-          wake();
           try {
+            wake();
             const pages = await targets(port);
             const scans = await Promise.allSettled(pages.map(target => withPage(target, async (page) => {
               const snapshot = await page.snapshot();
@@ -135,20 +175,32 @@ export async function runWeb(command, id, env, sender, readText) {
       } finally {
         process.removeListener('SIGINT', stop);
         process.removeListener('SIGTERM', stop);
-        await delivering;
+        await Promise.all(delivering);
       }
       return;
     }
     if (command === 'web-status') {
-      console.log(JSON.stringify(db.prepare('SELECT id, received_at, delivery, reply FROM web_events ORDER BY seq DESC LIMIT 20').all(), null, 2));
+      console.log(JSON.stringify(webStatus(db), null, 2));
       return;
     }
     const event = db.prepare('SELECT * FROM web_events WHERE id = ?').get(id);
     if (!event || !allowed.has(event.chat)) throw new Error('Unknown or unapproved event.');
+    if (command === 'web-complete') {
+      const result = db.prepare(`
+        UPDATE web_events SET reply = 'skipped'
+        WHERE id = ? AND reply = 'ready' AND delivery IN ('sending', 'accepted')
+      `).run(id);
+      if (!result.changes) throw new Error('No active event to complete without a reply.');
+      console.log('Event completed without a reply.');
+      return;
+    }
     if (command === 'web-resolve') {
-      const result = db.prepare("UPDATE web_events SET reply = 'reviewed' WHERE id = ? AND reply = 'unknown'").run(id);
-      if (!result.changes) throw new Error('No uncertain reply for this event.');
-      console.log('Reviewed reply cleared without resending.');
+      const result = db.prepare(`
+        UPDATE web_events SET reply = 'reviewed'
+        WHERE id = ? AND (reply = 'unknown' OR (reply = 'ready' AND delivery IN ('accepted', 'held')))
+      `).run(id);
+      if (!result.changes) throw new Error('No held or unfinished event to review.');
+      console.log('Reviewed event cleared without resending.');
       return;
     }
     const text = command === 'web-reply' ? await readText() : undefined;
@@ -165,20 +217,20 @@ export async function runWeb(command, id, env, sender, readText) {
         const lock = db.prepare(`UPDATE web_events SET reply = 'preparing', reply_started_at = ? WHERE id = ? AND reply = 'ready'
           AND NOT EXISTS (SELECT 1 FROM web_events WHERE chat = ? AND reply IN ('preparing', 'sending', 'unknown'))`);
         if (!lock.run(Date.now(), id, event.chat).changes) throw new Error('A reply already exists or this chat has a held reply.');
-        const update = db.prepare('UPDATE web_events SET reply = ? WHERE id = ?');
+        const update = db.prepare('UPDATE web_events SET reply = ?, reply_verified_at = ? WHERE id = ?');
         let started = false;
         let state;
         try {
           state = await sendReply(page, message, text, () => {
-            update.run('sending', id);
+            update.run('sending', null, id);
             started = true;
           });
         } catch (error) {
-          update.run(started ? 'unknown' : 'ready', id);
+          update.run(started ? 'unknown' : 'ready', null, id);
           if (started) throw new Error('Reply outcome unknown. Review WhatsApp Web before any further reply.');
           throw error;
         }
-        update.run(state === 'blocked' ? 'ready' : state, id);
+        update.run(state === 'blocked' ? 'ready' : state, state === 'sent' ? Date.now() : null, id);
         if (state !== 'sent') throw new Error(state === 'blocked'
           ? 'Send blocked. Check the composer and chat in WhatsApp Web.'
           : 'Reply outcome unknown. Review WhatsApp Web before any further reply.');
