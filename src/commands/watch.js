@@ -1,9 +1,10 @@
 // watch: run the watcher until SIGINT (exit 130) or SIGTERM (exit 143).
 import { requireWebhook } from '../config.js';
 import { runWatcher, stderrLog } from '../watcher/watcher.js';
+import { defaultEngineFactory } from './engine-factory.js';
 import { parse } from './shared.js';
 
-export async function run({ config, args, db, engineFactory, signalSource = process, log = stderrLog, watcherOptions = {} }) {
+export async function run({ config, args, db, engineFactory = defaultEngineFactory, signalSource = process, log = stderrLog, watcherOptions = {} }) {
   parse(args, {}, { name: 'watch' });
   requireWebhook(config);
   const engine = engineFactory(config, log);

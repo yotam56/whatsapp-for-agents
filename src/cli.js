@@ -1,10 +1,11 @@
 // The CLI core: parse global flags, dispatch to src/commands/*, print JSON. bin/ is a thin shell
-// around runCli so tests can drive it in-process with injected stdin, clock and engine.
+// around runCli so tests can drive it in-process with injected stdin, clock and engine. Without an
+// injected engineFactory, watch and doctor use their default (src/commands/engine-factory.js).
 import { existsSync } from 'node:fs';
 import { loadConfig } from './config.js';
 import { BridgeError, toErrorJson } from './errors.js';
 import { openDb } from './store/db.js';
-import { defaultEngineFactory, defaultSleep } from './commands/shared.js';
+import { defaultSleep } from './commands/shared.js';
 
 const COMMANDS = {
   init: { load: () => import('./commands/init.js'), db: false, about: 'Write a private (0600) env template.' },
@@ -29,7 +30,7 @@ const help = () => ({
 
 export async function runCli({
   argv, env = {}, cwd = process.cwd(), stdin = null, stdout = process.stdout, stderr = process.stderr,
-  engineFactory = defaultEngineFactory, now = () => Date.now(), sleep = defaultSleep, signalSource, log, watcherOptions,
+  engineFactory, now = () => Date.now(), sleep = defaultSleep, signalSource, log, watcherOptions,
 } = {}) {
   const out = value => stdout.write(`${JSON.stringify(value)}\n`);
   const err = value => stderr.write(`${JSON.stringify(value)}\n`);

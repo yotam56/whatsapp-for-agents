@@ -61,13 +61,14 @@ test('only the webhook and the engine reference network APIs', () => {
 });
 
 test('only the commands that build the engine import the WhatsApp Web engine', () => {
-  const allowed = new Set(['src/commands/watch.js', 'src/commands/doctor.js', 'src/commands/shared.js']);
-  const offenders = files
-    .filter(f => !f.rel.startsWith('src/engine/') && !allowed.has(f.rel))
-    .filter(f => /from\s+['"][^'"]*engine\/whatsapp-web\//.test(f.text) || /import\(\s*['"][^'"]*engine\/whatsapp-web\//.test(f.text))
+  // engine-factory.js holds the default engine factory; only watch and doctor import it.
+  const allowed = new Set(['src/commands/watch.js', 'src/commands/doctor.js', 'src/commands/engine-factory.js']);
+  const imports = pattern => files
+    .filter(f => new RegExp(`from\\s+['"][^'"]*${pattern}`).test(f.text) || new RegExp(`import\\(\\s*['"][^'"]*${pattern}`).test(f.text))
     .map(f => f.rel);
-  // shared.js holds the default engine factory that watch and doctor use.
+  const offenders = imports('engine/whatsapp-web/').filter(rel => !rel.startsWith('src/engine/') && !allowed.has(rel));
   assert.deepEqual(offenders, []);
+  assert.deepEqual(imports('engine-factory\\.js').sort(), ['src/commands/doctor.js', 'src/commands/watch.js']);
 });
 
 test('the package has no npm dependencies', () => {

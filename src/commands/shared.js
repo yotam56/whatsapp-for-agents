@@ -6,7 +6,6 @@ import { parseArgs } from 'node:util';
 import { HEARTBEAT_ALIVE_MS, SEND_WAIT_MS, TEXT_MAX_CODE_POINTS } from '../constants.js';
 import { BridgeError } from '../errors.js';
 import { codePointLength, normalizeText, parseChatId, textHash } from '../ids.js';
-import { createWhatsAppWebEngine } from '../engine/whatsapp-web/engine.js';
 import { getMeta } from '../store/db.js';
 import { createHistoryRequest, createSend, getRequest, parseRequest } from '../store/requests.js';
 
@@ -137,6 +136,3 @@ export async function fetchHistory({ db, now, sleep }, { chat, limit, before = n
   const done = await waitForRequest(db, request.id, { now, sleep });
   return done.state === 'done';
 }
-
-export const defaultEngineFactory = (config, log) =>
-  createWhatsAppWebEngine({ port: config.port, chromeCmd: config.chromeCmd, log });

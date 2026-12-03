@@ -1,6 +1,7 @@
 // doctor [--probe]: setup diagnostics. Ids are masked; the webhook key is never printed.
 import { requireWebhook } from '../config.js';
 import { getMeta } from '../store/db.js';
+import { defaultEngineFactory } from './engine-factory.js';
 import { parse, watcherAlive } from './shared.js';
 
 const ID_KEYS = new Set(['id', 'phone', 'lid', 'pn', 'jid']);
@@ -18,7 +19,7 @@ export function maskIds(value, key = '') {
   return value;
 }
 
-export async function run({ config, args, engineFactory, db = null, now = () => Date.now() }) {
+export async function run({ config, args, engineFactory = defaultEngineFactory, db = null, now = () => Date.now() }) {
   const { values } = parse(args, { probe: { type: 'boolean' } }, { name: 'doctor' });
   const problems = [];
   let webhookHttps = false;
