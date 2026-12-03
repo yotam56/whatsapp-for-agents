@@ -29,8 +29,9 @@ export function fakeScheduler(clock) {
         let next = null;
         for (const timer of timers) if (timer.at <= end && (!next || timer.at < next.at)) next = timer;
         if (!next) break;
-        clock.set(next.at);
-        if (next.repeat) next.at += next.ms; else timers.delete(next);
+        // After a clock jump an overdue timer fires once, now, like a real timer after sleep.
+        clock.set(Math.max(clock.now(), next.at));
+        if (next.repeat) next.at = clock.now() + next.ms; else timers.delete(next);
         next.fn();
         await new Promise(resolve => setImmediate(resolve));
       }

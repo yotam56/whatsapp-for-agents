@@ -89,3 +89,23 @@ test('correlateEcho links within 2 min and ignores 3 min', () => {
   assert.equal(row.result.message_id, 'W1');
   assert.equal(correlateEcho(db, { chat: '1@c.us', text: 'Hi there', messageId: 'W2', ts: T + 91_000 }), null);
 });
+
+test('correlateEcho never links a message id that already belongs to another send', () => {
+  const db = openDb(':memory:');
+  const first = send(db, { text: 'Got it' });
+  finishRequest(db, first.id, 'sent', { result: { message_id: 'W1' } }, T + 500);
+  const second = send(db, { text: 'Got it', now: T + 60_000 });
+  db.prepare("UPDATE requests SET state = 'unknown' WHERE id = ?").run(second.id);
+  assert.equal(correlateEcho(db, { chat: '1@c.us', text: 'Got it', messageId: 'W1', ts: T + 1000 }), null);
+  assert.equal(getRequest(db, second.id).state, 'unknown');
+  assert.equal(correlateEcho(db, { chat: '1@c.us', text: 'Got it', messageId: 'W2', ts: T + 61_000 }), second.id);
+});
+
+test('claimNextRequest can be limited to sends, leaving history queued', () => {
+  const db = openDb(':memory:');
+  const h = createHistoryRequest(db, { chat: '1@c.us', limit: 5, now: T });
+  const s = send(db, { now: T + 1 });
+  assert.equal(claimNextRequest(db, T + 2, { kinds: ['send'] }).id, s.id);
+  assert.equal(claimNextRequest(db, T + 3, { kinds: ['send'] }), null);
+  assert.equal(claimNextRequest(db, T + 4).id, h.id);
+});

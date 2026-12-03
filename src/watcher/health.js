@@ -38,6 +38,16 @@ export function deriveFaults(health, { socketStalledMs = 0 } = {}) {
   return faults;
 }
 
+// True when the socket is connected and WhatsApp Web is not syncing: only then can a coverage
+// pass claim that what the store holds is complete (a reconnect burst may still be arriving).
+// Unreadable fields (null, 'UNKNOWN') do not count against it.
+export function connectionSettled(health) {
+  if (!health || !health.attached || health.syncing === true || health.socket?.stalled) return false;
+  if (typeof health.state === 'string' && health.state !== 'CONNECTED') return false;
+  const socketState = health.socket?.state;
+  return !(typeof socketState === 'string' && socketState !== 'CONNECTED' && socketState !== 'UNKNOWN');
+}
+
 // 'STARTING' | 'SCAN_QR_CODE' | 'WORKING' | 'FAILED'. STOPPED is decided by status from the heartbeat.
 export function deriveSession(health, faults, attached) {
   const codes = new Set(faults ?? []);

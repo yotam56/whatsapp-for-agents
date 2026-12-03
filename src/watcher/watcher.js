@@ -14,7 +14,7 @@ import { getMeta, setMeta, withTx } from '../store/db.js';
 import { clearFault, raiseFault } from '../store/faults.js';
 import { getRequest, markStaleSendingUnknown } from '../store/requests.js';
 import { processRequests } from './actions.js';
-import { HEALTH_CODES, deriveFaults, deriveSession, publishFaults, syncHealthFaults } from './health.js';
+import { HEALTH_CODES, connectionSettled, deriveFaults, deriveSession, publishFaults, syncHealthFaults } from './health.js';
 import { ingestMessage } from './ingest.js';
 import { acquireLock, refreshLock, releaseLock } from './lock.js';
 import { expirePendingDecrypt, runBaseline, runCatchUp, runReconcile } from './reconcile.js';
@@ -134,7 +134,8 @@ export async function runWatcher({
     db, config, account: accountOf, clock, fetch,
     log: message => safeLog({ level: 'info', event: 'delivery', message }),
   });
-  const ctx = { db, dispatcher, clock, log: safeLog, config, account: accountOf, fetch, sleep, stopping: () => stopping };
+  const ctx = { db, dispatcher, clock, log: safeLog, config, account: accountOf, fetch, sleep,
+    stopping: () => stopping, ready: () => ready };
 
   // --- startup: a send left `sending` by a previous run may or may not have happened ---
   guard('stale sends', () => {
@@ -243,8 +244,9 @@ export async function runWatcher({
     if (stopping) return;
     attached = Boolean(health?.attached);
     const nowListenerOk = attached && health.listener === 'store';
-    // Coverage is not claimed while detached or without the listener; catch up once it is back.
-    if (!nowListenerOk || !listenerOk) needCatchUp = true;
+    // Coverage is not claimed while detached, without the listener, or while the socket is down
+    // or syncing (a reconnect burst carries old timestamps); catch up once it is back.
+    if (!nowListenerOk || !listenerOk || !connectionSettled(health)) needCatchUp = true;
     listenerOk = nowListenerOk;
     if (health?.account?.id && health.account.id !== account?.id) {
       account = { id: health.account.id, phone: health.account.phone ?? null };

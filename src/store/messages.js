@@ -1,4 +1,4 @@
-import { SKEW_MS, HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT } from '../constants.js';
+import { SKEW_MS, HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, RETENTION_MS } from '../constants.js';
 import { chatType, eventIdFor, isIgnoredChat, messageKey } from '../ids.js';
 import { getMeta, withTx } from './db.js';
 
@@ -56,7 +56,8 @@ export function history(db, chatId, { limit = HISTORY_DEFAULT_LIMIT, beforeTs = 
 
 // Spec 6.1 newness plus 6.2 wake rules. A message is new when it has no row yet, or is
 // still waiting for decryption, and its timestamp is not older than the baseline minus skew.
-export function shouldWake(db, msg) {
+// A message older than the retention is never new: its row may simply have been pruned.
+export function shouldWake(db, msg, { now = Date.now() } = {}) {
   const chat = canonicalChat(db, msg.chat.id);
   if (chatType(chat) !== 'direct' || msg.from_me) return false;
   const typeOk = WAKE_TYPES.has(msg.type) || (msg.type === 'unsupported' && isCiphertext(msg));
@@ -64,7 +65,7 @@ export function shouldWake(db, msg) {
   const baseline = Number(getMeta(db, 'baseline_at'));
   if (!Number.isFinite(baseline) || !getMeta(db, 'baseline_at')) return false;
   const ts = Date.parse(msg.timestamp);
-  if (!Number.isFinite(ts) || ts < baseline - SKEW_MS) return false;
+  if (!Number.isFinite(ts) || ts < baseline - SKEW_MS || ts < now - RETENTION_MS) return false;
   const row = db.prepare('SELECT state FROM messages WHERE key = ?').get(messageKey(chat, msg.id));
   return !row || row.state === 'pending_decrypt';
 }
@@ -94,7 +95,7 @@ export function recordMessage(db, input, { now, wake, catchUp = false }) {
     if (row && row.state === 'ok') return { stored: false, event: null };
     if (row && row.state === 'pending_decrypt' && pending) return { stored: false, event: null };
 
-    const willWake = wake && shouldWake(db, msg);
+    const willWake = wake && shouldWake(db, msg, { now });
     const state = pending ? 'pending_decrypt' : 'ok';
     const json = JSON.stringify(msg);
     if (!row) {

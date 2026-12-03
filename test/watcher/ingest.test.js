@@ -61,3 +61,47 @@ test('an echo on the LID chat matches a send queued for its phone chat', () => {
   ingestMessage(t.ctx, message({ id: 'E2', ts: BASE + 1000, fromMe: true, text: 'hi', chat: '777@lid' }), {});
   assert.equal(getRequest(t.db, req.id).state, 'sent');
 });
+
+test('re-ingesting an already recorded own message never resolves a later send with the same text', async () => {
+  const { runReconcile } = await import('../../src/watcher/reconcile.js');
+  const { processRequests } = await import('../../src/watcher/actions.js');
+  const t = watcherCtx();
+  t.engine.onMessage(m => ingestMessage(t.ctx, m, {}));
+  const first = createSend(t.db, { chat: '1555000@c.us', text: 'Got it', now: BASE });
+  await processRequests(t.ctx, t.engine); // sent, its echo X recorded
+  assert.equal(getRequest(t.db, first.id).state, 'sent');
+  t.clock.advance(60_000);
+  const second = createSend(t.db, { chat: '1555000@c.us', text: 'Got it', now: t.clock.now() });
+  // A reconcile pass runs while the second send is in flight, then the send times out.
+  t.engine.sendScript.push(async () => { await runReconcile(t.ctx, t.engine); return 'timeout'; });
+  await processRequests(t.ctx, t.engine);
+  assert.equal(getRequest(t.db, second.id).state, 'unknown');
+  assert.equal(activeFaults(t.db).find(f => f.code === 'send_unknown')?.key, second.id);
+});
+
+test('after a restart, catch-up re-reading an earlier send echo leaves the unknown send unresolved', async () => {
+  const { runCatchUp } = await import('../../src/watcher/reconcile.js');
+  const { setMeta } = await import('../../src/store/db.js');
+  const t = watcherCtx();
+  setMeta(t.db, 'covered_until', BASE - 10 * 60_000);
+  const first = createSend(t.db, { chat: '1555000@c.us', text: 'Got it', now: BASE - 60_000 });
+  t.db.prepare("UPDATE requests SET state = 'sending' WHERE id = ?").run(first.id);
+  ingestMessage(t.ctx, t.engine.store(message({ id: 'X', ts: BASE - 59_000, fromMe: true, text: 'Got it' })), {});
+  assert.equal(getRequest(t.db, first.id).state, 'sent');
+  const second = createSend(t.db, { chat: '1555000@c.us', text: 'Got it', now: BASE });
+  t.db.prepare("UPDATE requests SET state = 'unknown' WHERE id = ?").run(second.id);
+  raiseFault(t.db, 'send_unknown', second.id, null, BASE);
+  await runCatchUp(t.ctx, t.engine);
+  assert.equal(getRequest(t.db, second.id).state, 'unknown');
+  assert.equal(activeFaults(t.db).length, 1);
+});
+
+test('a first-seen own message whose id another send already holds does not resolve a different send', () => {
+  const t = watcherCtx();
+  const first = createSend(t.db, { chat: '1555000@c.us', text: 'Got it', now: BASE });
+  t.db.prepare(`UPDATE requests SET state = 'sent', result = '{"message_id":"X"}' WHERE id = ?`).run(first.id);
+  const second = createSend(t.db, { chat: '1555000@c.us', text: 'Got it', now: BASE + 30_000 });
+  t.db.prepare("UPDATE requests SET state = 'unknown' WHERE id = ?").run(second.id);
+  ingestMessage(t.ctx, message({ id: 'X', ts: BASE + 1000, fromMe: true, text: 'Got it' }), {});
+  assert.equal(getRequest(t.db, second.id).state, 'unknown');
+});

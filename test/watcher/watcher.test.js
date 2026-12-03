@@ -301,3 +301,65 @@ test('a socket seen stalled for more than 60 s raises socket_disconnected; recon
   assert.deepEqual(activeFaults(w.db).map(f => f.code), []);
   await w.stop();
 });
+
+test('fresh install: a history request waits for the baseline, so a held live message still wakes once', async () => {
+  const { createHistoryRequest } = await import('../../src/store/requests.js');
+  const clock = fakeClock(BASE);
+  const engine = new FakeEngine({ clock });
+  engine.view.syncing = true; // the baseline waits for sync
+  const w = start({ clock, engine });
+  await settle();
+  engine.emit(message({ id: 'LIVE', ts: clock.now() }));
+  const h = createHistoryRequest(w.db, { chat: '1555000@c.us', limit: 20, now: clock.now() });
+  const s = createSend(w.db, { chat: '1666000@c.us', text: 'x', now: clock.now() + 1 });
+  await w.scheduler.advance(500);
+  assert.equal(getRequest(w.db, h.id).state, 'queued', 'deferred until the baseline is done');
+  assert.equal(getRequest(w.db, s.id).state, 'sent', 'sends are not blocked');
+  engine.view.syncing = false;
+  await w.scheduler.advance(2000);
+  assert.deepEqual(w.fetch.events().map(e => e.message.id), ['LIVE']);
+  assert.equal(getRequest(w.db, h.id).state, 'done');
+  await w.stop();
+});
+
+test('a 20 min socket outage with the tab attached is caught up from covered_until once it reconnects', async () => {
+  const clock = fakeClock(BASE);
+  const engine = new FakeEngine({ clock });
+  const w = start({ clock, engine });
+  await settle();
+  await w.scheduler.advance(30_000);
+  const covered = Number(getMeta(w.db, 'covered_until'));
+  const outageStart = clock.now();
+  engine.view.state = 'TIMEOUT';
+  engine.view.socket = { state: 'TIMEOUT', stalled: true, reconnect: 'requested', attemptAt: null, stream: null };
+  await w.scheduler.advance(20 * MIN);
+  assert.equal(Number(getMeta(w.db, 'covered_until')), covered, 'not advanced during the outage');
+  engine.view.state = 'CONNECTED';
+  engine.view.socket = { state: 'CONNECTED', stalled: false, reconnect: null, attemptAt: null, stream: null };
+  // Delivered in the reconnect burst with its original timestamp; the listener missed it.
+  engine.store(message({ id: 'QUEUED', ts: outageStart + 2 * MIN }));
+  await w.scheduler.advance(40_000);
+  assert.deepEqual(w.fetch.events().map(e => [e.message.id, e.catch_up]), [['QUEUED', true]]);
+  await w.scheduler.advance(60_000);
+  assert.equal(w.fetch.events().length, 1);
+  await w.stop();
+});
+
+test('a 20 min clock jump between passes owes a catch-up; the stale reconcile does not advance', async () => {
+  const clock = fakeClock(BASE);
+  const engine = new FakeEngine({ clock });
+  const w = start({ clock, engine });
+  await settle();
+  await w.scheduler.advance(30_000);
+  const covered = Number(getMeta(w.db, 'covered_until'));
+  const slept = clock.now();
+  engine.store(message({ id: 'WHILE_ASLEEP', ts: slept + MIN }));
+  clock.advance(20 * MIN); // the laptop sleeps; overdue timers fire on wake
+  await w.scheduler.advance(0);
+  assert.equal(Number(getMeta(w.db, 'covered_until')), covered, 'the stale reconcile pass did not advance');
+  await w.scheduler.advance(6000); // the owed catch-up runs on the next health tick
+  const sinceValues = engine.calls.loadMessages.map(c => c.sinceMs);
+  assert.ok(sinceValues.includes(covered - 15 * MIN), 'caught up from covered_until');
+  assert.deepEqual(w.fetch.events().map(e => [e.message.id, e.catch_up]), [['WHILE_ASLEEP', true]]);
+  await w.stop();
+});

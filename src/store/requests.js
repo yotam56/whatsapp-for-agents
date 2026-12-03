@@ -54,10 +54,13 @@ export function finishRequest(db, id, state, { result, error } = {}, now) {
 }
 
 // Oldest queued request. A send that fails the burst check is failed and the next one is tried.
-export function claimNextRequest(db, now) {
+// `kinds` limits the claim to those request kinds (others stay queued).
+export function claimNextRequest(db, now, { kinds = null } = {}) {
+  const only = kinds ? `AND kind IN (${kinds.map(() => '?').join(', ')})` : '';
   return withTx(db, () => {
     for (;;) {
-      const row = db.prepare("SELECT * FROM requests WHERE state = 'queued' ORDER BY created_at, rowid LIMIT 1").get();
+      const row = db.prepare(`SELECT * FROM requests WHERE state = 'queued' ${only}
+        ORDER BY created_at, rowid LIMIT 1`).get(...(kinds ?? []));
       if (!row) return null;
       if (row.kind !== 'send') return row;
       const burst = checkBurst(db, row.chat, now);
@@ -81,9 +84,13 @@ export function markStaleSendingUnknown(db, now) {
   });
 }
 
-// ts is the echoed message's time in ms.
+// ts is the echoed message's time in ms. A message id already linked to a send is never
+// linked to another one.
 export function correlateEcho(db, { chat, text, messageId, ts }) {
   return withTx(db, () => {
+    const owned = db.prepare(`SELECT 1 FROM requests WHERE kind = 'send' AND result IS NOT NULL
+      AND json_extract(result, '$.message_id') = ?`).get(messageId);
+    if (owned) return null;
     const row = db.prepare(`SELECT id FROM requests WHERE kind = 'send' AND state IN ('sending', 'unknown')
       AND chat = ? AND text_hash = ? AND created_at <= ? AND created_at >= ? ORDER BY created_at LIMIT 1`)
       .get(chat, textHash(text), ts + ECHO_WINDOW_MS, ts - ECHO_WINDOW_MS);

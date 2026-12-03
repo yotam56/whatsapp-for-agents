@@ -156,3 +156,28 @@ test('ciphertext still undecrypted after 10 min wakes once as unsupported', () =
   ingestMessage(t.ctx, message({ id: 'X', ts: BASE, text: 'late' }), {});
   assert.equal(t.fetch.events().length, 1);
 });
+
+test('reconcile does not advance covered_until after a gap longer than the overlap since the last pass', async () => {
+  const t = watcherCtx();
+  setMeta(t.db, 'covered_until', BASE - 35 * MIN);
+  setMeta(t.db, 'last_reconcile_at', BASE - 20 * MIN); // the laptop slept
+  const result = await runReconcile(t.ctx, t.engine);
+  assert.equal(result.complete, false);
+  assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - 35 * MIN);
+});
+
+test('reconcile and catch-up do not advance while the socket is not connected or WhatsApp is syncing', async () => {
+  for (const patch of [{ state: 'TIMEOUT' }, { socket: { state: 'OPENING', stalled: true } }]) {
+    const t = watcherCtx();
+    setMeta(t.db, 'covered_until', BASE - 20 * MIN);
+    Object.assign(t.engine.view, patch);
+    assert.equal((await runReconcile(t.ctx, t.engine)).complete, false, JSON.stringify(patch));
+    assert.equal((await runCatchUp(t.ctx, t.engine)).complete, false, JSON.stringify(patch));
+    assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - 20 * MIN);
+  }
+  const t = watcherCtx();
+  setMeta(t.db, 'covered_until', BASE - 20 * MIN);
+  t.engine.view.syncing = true;
+  assert.equal((await runReconcile(t.ctx, t.engine)).complete, false);
+  assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - 20 * MIN);
+});

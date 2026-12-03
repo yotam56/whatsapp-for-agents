@@ -126,3 +126,32 @@ test('a history request that cannot load fails and does not block the queue', as
   assert.equal(req(t, h.id).error.code, 'engine_unavailable');
   assert.equal(req(t, s.id).state, 'sent');
 });
+
+test('history wakes a new message only inside covered_until - overlap; older or pruned ones never wake', async () => {
+  const { setMeta } = await import('../../src/store/db.js');
+  const DAY = 86400000;
+  const t = watcherCtx({ baseline: BASE - 90 * DAY }); // an install older than the retention
+  setMeta(t.db, 'covered_until', BASE - 20 * 60_000);
+  t.engine.store(message({ id: 'PRUNED', ts: BASE - 40 * DAY }));   // delivered long ago, row pruned
+  t.engine.store(message({ id: 'OLDER', ts: BASE - 2 * DAY }));     // before covered_until - overlap
+  t.engine.store(message({ id: 'MISSED', ts: BASE - 30 * 60_000 })); // inside covered_until - overlap
+  const r = createHistoryRequest(t.db, { chat: '1555000@c.us', limit: 20, now: BASE });
+  await processRequests(t.ctx, t.engine);
+  assert.equal(req(t, r.id).state, 'done');
+  assert.equal(t.db.prepare('SELECT count(*) AS n FROM messages').get().n, 3);
+  assert.deepEqual(t.fetch.events().map(e => e.message.id), ['MISSED']);
+});
+
+test('history requests wait while ctx.ready() is false; sends still run', async () => {
+  const t = watcherCtx();
+  let ready = false;
+  t.ctx.ready = () => ready;
+  const h = createHistoryRequest(t.db, { chat: '1555000@c.us', limit: 5, now: BASE });
+  const s = createSend(t.db, { chat: '1555000@c.us', text: 'x', now: BASE + 1 });
+  await processRequests(t.ctx, t.engine);
+  assert.equal(req(t, h.id).state, 'queued');
+  assert.equal(req(t, s.id).state, 'sent');
+  ready = true;
+  await processRequests(t.ctx, t.engine);
+  assert.equal(req(t, h.id).state, 'done');
+});

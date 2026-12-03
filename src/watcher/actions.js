@@ -1,6 +1,7 @@
 // Executes queued requests (send, history) one at a time (spec 6.4, 6.5).
 import { BridgeError } from '../errors.js';
-import { HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT } from '../constants.js';
+import { HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, OVERLAP_MS } from '../constants.js';
+import { getMeta } from '../store/db.js';
 import { messageKey } from '../ids.js';
 import { activeFaults, raiseFault } from '../store/faults.js';
 import { canonicalChat } from '../store/messages.js';
@@ -66,8 +67,9 @@ async function runSend(ctx, engine, request) {
   }
 }
 
-// Loads a chat's recent messages into the store. They go through ingest, so the newness rule
-// applies as everywhere: history older than the baseline is recorded without waking.
+// Loads a chat's messages into the store. Only messages inside the coverage window
+// (covered_until - overlap onwards) may wake, under the usual newness rule: older history,
+// including messages delivered long ago whose rows were pruned, is recorded without waking.
 async function runHistory(ctx, engine, request) {
   const { db, clock } = ctx;
   const limit = Math.max(1, Math.min(HISTORY_MAX_LIMIT, Math.trunc(request.payload.limit) || HISTORY_DEFAULT_LIMIT));
@@ -77,11 +79,15 @@ async function runHistory(ctx, engine, request) {
     const row = db.prepare('SELECT ts FROM messages WHERE key = ?').get(messageKey(chat, String(request.payload.before)));
     if (Number.isFinite(row?.ts)) beforeTs = row.ts;
   }
+  const covered = Number(getMeta(db, 'covered_until') ?? getMeta(db, 'baseline_at'));
+  const wakeFrom = Number.isFinite(covered) && covered > 0 ? covered - OVERLAP_MS : Infinity;
   let loaded = 0;
   for (const window of HISTORY_WINDOWS) {
     const since = window ? beforeTs - window : 0;
     const { messages } = await engine.loadMessages(request.chat, since);
-    for (const msg of messages) ingestMessage(ctx, msg, { catchUp: true });
+    for (const msg of messages) {
+      ingestMessage(ctx, msg, { catchUp: true, wake: Date.parse(msg.timestamp) >= wakeFrom });
+    }
     loaded = messages.filter(msg => Date.parse(msg.timestamp) < beforeTs).length;
     if (loaded >= limit) break;
   }
@@ -90,11 +96,14 @@ async function runHistory(ctx, engine, request) {
 
 // Claims and runs requests until the queue is empty (or the watcher stops). One at a time:
 // engine.send is not serialised internally. Never throws for a request's own failure.
+// While ctx.ready() is false (fresh install, baseline pending) history requests stay queued:
+// recording messages before the baseline would mark held live messages as seen.
 export async function processRequests(ctx, engine) {
   const { db, clock } = ctx;
   let handled = 0;
   while (!ctx.stopping?.()) {
-    const row = claimNextRequest(db, clock.now());
+    const ready = ctx.ready ? ctx.ready() : true;
+    const row = claimNextRequest(db, clock.now(), ready ? {} : { kinds: ['send'] });
     if (!row) break;
     handled++;
     let request;

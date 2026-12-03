@@ -4,6 +4,7 @@ import { DECRYPT_TIMEOUT_MS, OVERLAP_MS, SYNCING_FALLBACK_MS } from '../constant
 import { getMeta, setMeta } from '../store/db.js';
 import { raiseFault } from '../store/faults.js';
 import { recordMessage } from '../store/messages.js';
+import { connectionSettled } from './health.js';
 import { ingestMessage } from './ingest.js';
 
 const SYNC_POLL_MS = 1000;
@@ -79,6 +80,10 @@ async function scan(ctx, engine, { since, passStart, catchUp }) {
   return covered;
 }
 
+async function settledNow(engine) {
+  try { return connectionSettled(await engine.health()); } catch { return false; }
+}
+
 const advanceCovered = (db, value) => {
   const current = metaNumber(db, 'covered_until');
   if (current === null || value > current) setMeta(db, 'covered_until', value);
@@ -92,7 +97,7 @@ export async function runCatchUp(ctx, engine) {
   const synced = await waitForSync(ctx, engine);
   const passStart = clock.now();
   const covered = await scan(ctx, engine, { since: coveredUntil - OVERLAP_MS, passStart, catchUp: true });
-  const complete = synced && covered && !ctx.stopping?.();
+  const complete = synced && covered && !ctx.stopping?.() && await settledNow(engine);
   if (complete) {
     advanceCovered(db, passStart - OVERLAP_MS);
     setMeta(db, 'last_reconcile_at', passStart);
@@ -102,15 +107,21 @@ export async function runCatchUp(ctx, engine) {
 }
 
 // Every 30 s: chats active within the overlap, their messages since now - overlap.
+// It does not advance covered_until when more than the overlap passed since the previous pass
+// (sleep, a stalled loop) or while the socket is not settled: anything older than the window
+// could have been missed, so the caller owes a catch-up from covered_until instead.
 export async function runReconcile(ctx, engine) {
   const { db, clock } = ctx;
   const passStart = clock.now();
+  const previous = metaNumber(db, 'last_reconcile_at');
+  const gap = previous !== null && passStart - previous > OVERLAP_MS;
   const covered = await scan(ctx, engine, { since: passStart - OVERLAP_MS, passStart, catchUp: false });
-  if (covered && !ctx.stopping?.()) {
+  const complete = covered && !gap && !ctx.stopping?.() && await settledNow(engine);
+  if (complete) {
     advanceCovered(db, passStart - OVERLAP_MS);
     setMeta(db, 'last_reconcile_at', passStart);
   }
-  return { complete: covered };
+  return { complete };
 }
 
 // A message still ciphertext 10 min after it was first seen is delivered once as unsupported.

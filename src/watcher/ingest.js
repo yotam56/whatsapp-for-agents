@@ -1,5 +1,5 @@
 // One message from the engine (live, catch-up, reconcile or history) into the store.
-import { chatType } from '../ids.js';
+import { chatType, messageKey } from '../ids.js';
 import { setMeta } from '../store/db.js';
 import { clearFault } from '../store/faults.js';
 import { canonicalChat, recordMessage, rememberAlias } from '../store/messages.js';
@@ -14,7 +14,8 @@ function sendChats(db, raw, chat) {
 }
 
 // ctx = { db, dispatcher, clock, log }. Returns recordMessage's { stored, event }.
-export function ingestMessage(ctx, msg, { catchUp = false } = {}) {
+// wake: false records without waking (history outside the coverage window).
+export function ingestMessage(ctx, msg, { catchUp = false, wake = true } = {}) {
   const { db, dispatcher, clock } = ctx;
   const now = clock.now();
   const from = msg.from ?? {};
@@ -26,7 +27,10 @@ export function ingestMessage(ctx, msg, { catchUp = false } = {}) {
   }
 
   const chat = canonicalChat(db, msg.chat.id);
-  if (msg.from_me && msg.type === 'text' && typeof msg.text?.body === 'string') {
+  // Echo correlation only when the message first appears (spec 6.5): reconcile, catch-up and
+  // history re-read recorded messages, which must never resolve a later send with the same text.
+  const firstSeen = !db.prepare('SELECT 1 FROM messages WHERE key = ?').get(messageKey(chat, msg.id));
+  if (firstSeen && msg.from_me && msg.type === 'text' && typeof msg.text?.body === 'string') {
     const ts = Date.parse(msg.timestamp);
     if (Number.isFinite(ts)) {
       for (const candidate of sendChats(db, msg.chat.id, chat)) {
@@ -40,7 +44,7 @@ export function ingestMessage(ctx, msg, { catchUp = false } = {}) {
     }
   }
 
-  const result = recordMessage(db, msg, { now, wake: true, catchUp });
+  const result = recordMessage(db, msg, { now, wake, catchUp });
   if (result.event) dispatcher.kick();
   if (result.stored) setMeta(db, 'last_message_at', now);
   return result;

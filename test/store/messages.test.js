@@ -157,3 +157,12 @@ test('openDb creates a 0600 file, sets schema_version and WAL', () => {
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
   db.close();
 });
+
+test('a message older than the 30-day retention is never new, even with an older baseline', () => {
+  const db = fresh();
+  setMeta(db, 'baseline_at', BASE - 90 * 24 * 60 * MIN);
+  const old = msg({ id: 'OLD', timestamp: new Date(BASE - 31 * 24 * 60 * MIN).toISOString() });
+  assert.equal(recordMessage(db, old, { now: BASE, wake: true }).event, null);
+  const recent = msg({ id: 'RECENT', timestamp: new Date(BASE - 29 * 24 * 60 * MIN).toISOString() });
+  assert.ok(recordMessage(db, recent, { now: BASE, wake: true }).event);
+});
