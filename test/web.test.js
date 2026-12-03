@@ -505,3 +505,61 @@ test('a bare-message reply re-verifies identity before posting', async () => {
   await assert.rejects(sendReply(page, msg('3AFIXTURE'), 'reply', assert.fail), /Chat identity changed/);
   assert.deepEqual(calls, ['insert']);
 });
+
+test('owners policy permits a verified allowlisted group without assigning trust', () => {
+  const group = 'fixture-group@g.us';
+  const env = { WHATSAPP_WEB_SCOPE: 'all', WHATSAPP_WEB_REPLY_ALLOW: group };
+  assert.equal(chatAccess(webConfig(env), group).trusted, false);
+  assert.equal(mayReply(webConfig(env), group, false, [], 'active_store'), true);
+  assert.equal(mayReply(webConfig(env), group, false, [], 'contact_info'), false);
+  assert.equal(mayReply(webConfig(env), 'different@g.us', false, [], 'header'), false);
+  assert.equal(mayReply(webConfig({ ...env, WHATSAPP_WEB_NO_REPLY: group }), group, false, [], 'header'), false);
+});
+
+test('store group context resolves participants and matches own phone and LID independently', () => {
+  const group = 'fixture-group@g.us';
+  const me = '15550000133@c.us';
+  const ownLid = 'fixture-self@lid';
+  const sender = 'fixture-participant@lid';
+  const phone = '15550000144@c.us';
+  const model = { id: group, active: true, formattedTitle: 'Synthetic group', msgs: { models: [
+    { id: { id: 'first', fromMe: false, remote: group, participant: sender }, type: 'chat', body: 'one',
+      mentionedJidList: [me], quotedParticipant: 'other@lid' },
+    { id: { id: 'second', fromMe: false, remote: group, participant: 'other@lid' }, type: 'chat', body: 'two',
+      mentionedJidList: [sender], quotedParticipant: ownLid },
+  ] } };
+  const collections = { Chat: { getModelsArray: () => [model] }, Contact: new Map([
+    [sender, { id: sender, name: 'Synthetic participant', phoneNumber: phone }],
+  ]) };
+  const window = { require: name => name === 'WAWebCollections' ? collections : {
+    getMaybeMePnUser: () => me, getMaybeMeLidUser: () => ownLid,
+  } };
+  const result = runInNewContext(`(${readActiveStore.toString()})()`, { window });
+  assert.equal(result.groupName, 'Synthetic group');
+  const [first, second] = result.messages;
+  assert.deepEqual(JSON.parse(JSON.stringify(first)), { id: 'first', chat: group, outgoing: false, text: 'one',
+    senderId: sender, senderName: 'Synthetic participant', timestamp: null, mediaType: null, caption: null,
+    senderPhone: '15550000144', groupName: 'Synthetic group', mentionedMe: true, quotesMe: false });
+  assert.equal(second.senderPhone, null);
+  assert.equal(second.mentionedMe, false);
+  assert.equal(second.quotesMe, true);
+});
+
+test('renderer excludes quoted text from the actual reply body', () => {
+  const group = 'fixture-group@g.us';
+  const header = { getAttribute: () => null, querySelector: () => null, querySelectorAll: () => [] };
+  const message = {
+    classList: { contains: key => key === 'message-in' }, querySelector: () => null,
+    getAttribute: key => key === 'data-id' ? `false_${group}_fixture-message` : null,
+    closest() { return this; }, querySelectorAll: selector => selector.startsWith('.selectable-text') ? [
+      { innerText: 'Quoted fixture', closest: () => true }, { innerText: 'Reply fixture', closest: () => null },
+    ] : [],
+  };
+  const main = { querySelector: () => header, querySelectorAll: () => [message] };
+  const result = runInNewContext(`(${readPage.toString()})()`, {
+    location: { origin: 'https://web.whatsapp.com' }, window: {}, URLSearchParams,
+    document: { querySelector: selector => selector === '#main' ? main : null, querySelectorAll: () => [] },
+  });
+  assert.equal(result.chat, group);
+  assert.equal(result.messages[0].text, 'Reply fixture');
+});

@@ -24,7 +24,7 @@ Wake Grok Bot from a personal WhatsApp Web session and reply to the incoming cha
 
    ```sh
    whatsapp-for-agents web-init
-   whatsapp-for-agents web-list
+   whatsapp-for-agents web-list --raw
    ```
 
    Set `GROKBOT_WEBHOOK_URL`, `GROKBOT_WEBHOOK_KEY`, and `WHATSAPP_WEB_CHATS` in `.env.web`. The last field is a comma-separated list of exact IDs from the open chats you approved. Set `WHATSAPP_WEB_PORT` if using a different port. Use the same environment file for the watcher and routine. Relative browser database paths resolve from that file’s directory when using `--env-file`.
@@ -69,11 +69,12 @@ For a direct chat identified by `@lid`, the watcher uses the linked WhatsApp con
 | `WHATSAPP_WEB_SCOPE` | `listed` is the existing default. `all` uses one tab. |
 | `WHATSAPP_WEB_OWNERS` | Comma-separated international owner numbers as digits. A direct chat with a verified matching number is trusted, including a LID chat with a verified phone link. Groups and unresolved LID chats are untrusted. |
 | `WHATSAPP_WEB_REPLY_POLICY` | `owners` is the all-chats default. `all` permits replies to other captured chats. `none` disables replies. Listed mode preserves its existing reply behavior unless configured. |
+| `WHATSAPP_WEB_REPLY_ALLOW` | Exact group chat IDs allowed to receive replies under the `owners` policy. Ignore and no-reply rules still apply. |
 | `WHATSAPP_WEB_IGNORE` | Comma-separated exact chat IDs to skip. |
 | `WHATSAPP_WEB_NO_REPLY` | Comma-separated exact chat IDs that can generate events but cannot receive replies. |
 | `WHATSAPP_WEB_APPROVAL_HASH` | SHA-256 hex digest of a high-entropy token held by the owner. Enables explicit single-use approvals for the `owners` policy. |
 
-`web-read` reports trust, message IDs, and visible content. In all-chats mode the queue retains enough visible message content to process a batch after navigation or restart. Keep the database private. Sender IDs, timestamps, and captions can be absent when WhatsApp does not expose them. Display names never confer trust.
+`web-read` reports trust, message IDs, and visible content. In all-chats mode the queue retains enough visible message content to process a batch after navigation or restart. Keep the database private. Sender IDs, timestamps, and captions can be absent when WhatsApp does not expose them. Display names never confer trust. Group reads include available participant and mention or quote metadata per message. This context stays on the bridge host. Use `web-list --raw` when a group ID is needed for private configuration.
 
 To approve one event, the owner runs `web-approve EVENT_ID` with the private token on standard input. The routine then uses `web-reply EVENT_ID --approved-by-owner` for that specific event. Approvals expire after ten minutes and are consumed before a send. Keep the token outside the agent’s environment and chat transcript.
 
