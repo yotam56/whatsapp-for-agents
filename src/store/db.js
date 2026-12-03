@@ -42,6 +42,8 @@ export function openDb(path, { now = Date.now() } = {}) {
     db.exec(SCHEMA);
     if (getMeta(db, 'schema_version') === null) {
       withTx(db, () => {
+        // Re-read under the write lock: another process may have migrated since the check above.
+        if (getMeta(db, 'schema_version') !== null) return;
         if (has02Tables(db)) migrateFrom02(db, now);
         setMeta(db, 'schema_version', '3');
       });
@@ -63,16 +65,24 @@ export function setMeta(db, key, value) {
     .run(key, String(value));
 }
 
-// Runs fn inside BEGIN IMMEDIATE, or directly when a transaction is already open.
+// Transaction depth per handle. node:sqlite's db.isTransaction only exists from Node 22.16,
+// and the floor is 22.13, so we track nesting ourselves.
+const depth = new WeakMap();
+
+// Runs fn inside BEGIN IMMEDIATE, or directly when called inside another withTx.
+// An error in a nested call propagates to the outermost call, which rolls everything back.
 export function withTx(db, fn) {
-  if (db.isTransaction) return fn();
+  if (depth.get(db) > 0) return fn();
   db.exec('BEGIN IMMEDIATE');
+  depth.set(db, 1);
   try {
     const result = fn();
     db.exec('COMMIT');
     return result;
   } catch (error) {
-    if (db.isTransaction) db.exec('ROLLBACK');
+    try { db.exec('ROLLBACK'); } catch { /* already rolled back by SQLite */ }
     throw error;
+  } finally {
+    depth.set(db, 0);
   }
 }

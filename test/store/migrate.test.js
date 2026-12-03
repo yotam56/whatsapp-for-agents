@@ -4,7 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { openDb, getMeta } from '../../src/store/db.js';
+import { openDb, getMeta, withTx } from '../../src/store/db.js';
 import { recordMessage } from '../../src/store/messages.js';
 import { undelivered } from '../../src/store/events.js';
 import { buildEvent } from '../../src/store/events.js';
@@ -25,7 +25,7 @@ const DDL_02 = `
     lid TEXT PRIMARY KEY, pn TEXT NOT NULL, source TEXT NOT NULL
   );
 `;
-const PR13 = ['delivery_attempts INTEGER NOT NULL DEFAULT 0', 'next_attempt_at INTEGER', 'lease_retried INTEGER NOT NULL DEFAULT 0'];
+const PR13 = ['delivery_attempts INTEGER NOT NULL DEFAULT 0', 'next_attempt_at INTEGER NOT NULL DEFAULT 0', 'lease_retried INTEGER NOT NULL DEFAULT 0'];
 
 const NOW = Date.parse('2026-12-03T12:00:00.000Z');
 
@@ -105,4 +105,51 @@ test('a fresh database sets no baseline and imports nothing', () => {
   const db = openDb(':memory:', { now: NOW });
   assert.equal(getMeta(db, 'baseline_at'), null);
   assert.equal(getMeta(db, 'schema_version'), '3');
+});
+
+test('a second opener does not migrate again (schema_version re-read under the lock)', () => {
+  const path = build02();
+  const stale = new DatabaseSync(path); // handle that opened before the first migration
+  const first = openDb(path, { now: NOW });
+  const second = openDb(path, { now: NOW + 99_000 });
+  assert.equal(Number(getMeta(second, 'baseline_at')), NOW);
+  assert.equal(first.prepare("SELECT count(*) AS n FROM events WHERE state = 'parked'").get().n, 4);
+  stale.close(); first.close(); second.close();
+});
+
+test('legacy seen rows on a LID chat are re-keyed to the phone chat', () => {
+  const path = build02();
+  const old = new DatabaseSync(path);
+  old.prepare("INSERT INTO seen VALUES ('9@lid\x1fLLL', '9@lid')").run();
+  old.prepare("INSERT INTO seen VALUES ('true_9@lid_MMM', '9@lid')").run();
+  old.prepare(`INSERT INTO web_events (id, chat, message_id, received_at) VALUES
+    ('evt_lid', '9@lid', '9@lid\x1fLLL', '2026-12-03T09:00:00.000Z')`).run();
+  old.close();
+  const db = openDb(path, { now: NOW });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE chat = '9@lid'").get().n, 0);
+  assert.equal(db.prepare("SELECT chat FROM messages WHERE key = '1@c.us\x1fLLL'").get().chat, '1@c.us');
+  const ev = db.prepare("SELECT chat, message_key FROM events WHERE id = 'evt_lid'").get();
+  assert.deepEqual({ ...ev }, { chat: '1@c.us', message_key: '1@c.us\x1fLLL' });
+  for (const id of ['LLL', 'MMM']) {
+    const r = recordMessage(db, {
+      id, chat: { id: '9@lid', type: 'direct', name: 'C' }, from: { id: '9@lid' }, from_me: false,
+      timestamp: new Date(NOW + 1000).toISOString(), type: 'text', text: { body: 'x' }, raw_type: 'chat',
+    }, { now: NOW + 2000, wake: true });
+    assert.equal(r.event, null, id);
+  }
+  db.close();
+});
+
+test('withTx nests, and an inner throw rolls the outer back (no db.isTransaction needed)', () => {
+  const db = openDb(':memory:');
+  db.exec('CREATE TABLE t (x)');
+  withTx(db, () => { db.exec('INSERT INTO t VALUES (1)'); withTx(db, () => db.exec('INSERT INTO t VALUES (2)')); });
+  assert.equal(db.prepare('SELECT count(*) AS n FROM t').get().n, 2);
+  assert.throws(() => withTx(db, () => {
+    db.exec('INSERT INTO t VALUES (3)');
+    withTx(db, () => { throw new Error('inner'); });
+  }), /inner/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM t').get().n, 2);
+  withTx(db, () => db.exec('INSERT INTO t VALUES (4)')); // usable again afterwards
+  assert.equal(db.prepare('SELECT count(*) AS n FROM t').get().n, 3);
 });
