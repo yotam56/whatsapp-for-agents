@@ -30,8 +30,8 @@ export function chatAccess(config, chat) {
   return { chatType, trusted: chatType === 'direct' && config.owners.has(phone) };
 }
 
-export function mayReply(config, chat, approved) {
-  if (config.ignore.has(chat) || config.noReply.has(chat) || config.replyPolicy === 'none') return false;
+export function mayReply(config, chat, approved, aliases = []) {
+  if (config.replyPolicy === 'none' || [chat, ...aliases].some(id => config.ignore.has(id) || config.noReply.has(id))) return false;
   return config.replyPolicy === 'all' || chatAccess(config, chat).trusted || approved;
 }
 
@@ -52,6 +52,10 @@ export function installScope(db) {
     CREATE TABLE IF NOT EXISTS web_verified_rows (
       hint TEXT PRIMARY KEY, chat TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS web_contact_aliases (
+      lid TEXT PRIMARY KEY, pn TEXT NOT NULL, source TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS web_contact_aliases_pn ON web_contact_aliases(pn);
     CREATE TABLE IF NOT EXISTS web_candidates (
       chat TEXT PRIMARY KEY, snapshot TEXT NOT NULL, retry_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
     );
@@ -108,8 +112,9 @@ export async function withBrowserLock(db, work, waitMs = 0) {
 }
 
 export async function openVerifiedChat(page, chat, hint = null) {
+  const matches = snapshot => chat && (snapshot?.chat === chat || snapshot?.contactAlias?.lid === chat);
   const before = await page.snapshot({ fresh: true });
-  if (chat && before?.chat === chat) return before;
+  if (matches(before)) return before;
   const clicked = await page.chatList(hint ?? chat);
   if (!clicked) {
     const number = /^([1-9]\d{5,14})@(?:c\.us|s\.whatsapp\.net)$/.exec(chat ?? '')?.[1];
@@ -119,7 +124,7 @@ export async function openVerifiedChat(page, chat, hint = null) {
   while (performance.now() < deadline) {
     await delay(125);
     const snapshot = await page.snapshot({ fresh: true });
-    if (snapshot?.chat && snapshot.chat === chat) return snapshot;
+    if (matches(snapshot)) return snapshot;
     if (!chat && snapshot?.chat && snapshot.chat !== before?.chat && snapshot.navigationConfirmed) return snapshot;
     if (chat && snapshot?.chat && snapshot.chat !== before?.chat) return null;
   }

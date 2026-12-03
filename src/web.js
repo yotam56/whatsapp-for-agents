@@ -15,6 +15,48 @@ function messageKey(chat, id) {
   return `${chat}\x1f${bare}`;
 }
 
+const mask = id => id.replace(/^[^@]+/, name => `***${name.slice(Math.max(1, name.length - 4))}`);
+const maskedAlias = ({ lid, pn, source }) => ({ lid: mask(lid), pn: mask(pn), source });
+
+function linkedLids(db, chat) {
+  return chat?.endsWith('@c.us')
+    ? db.prepare('SELECT lid FROM web_contact_aliases WHERE pn = ?').all(chat).map(item => item.lid) : [];
+}
+
+function rememberContactAlias(db, snapshot) {
+  const alias = snapshot.contactAlias;
+  if (!alias) {
+    // A previously mapped LID still needs fresh proof before its messages can use that PN.
+    return !snapshot.chat?.endsWith('@lid') ||
+      !db.prepare('SELECT 1 FROM web_contact_aliases WHERE lid = ?').get(snapshot.chat);
+  }
+  const { lid, pn, source } = alias;
+  if (snapshot.chat !== pn) return false;
+  const lookup = db.prepare('SELECT pn FROM web_contact_aliases WHERE lid = ?');
+  const known = lookup.get(lid);
+  if (known) return known.pn === pn;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = lookup.get(lid);
+    if (!existing) {
+      db.prepare('INSERT INTO web_contact_aliases VALUES (?, ?, ?)').run(lid, pn, source);
+      const insert = db.prepare('INSERT OR IGNORE INTO seen VALUES (?, ?)');
+      for (const row of db.prepare('SELECT message_id FROM seen WHERE chat = ?').all(lid)) {
+        const id = row.message_id.startsWith(`${lid}\x1f`) ? row.message_id.slice(lid.length + 1) : row.message_id;
+        insert.run(messageKey(pn, id), pn);
+      }
+      db.prepare('DELETE FROM seen WHERE chat = ?').run(lid);
+      db.prepare('UPDATE web_events SET chat = ? WHERE chat = ?').run(pn, lid);
+      db.prepare('UPDATE web_verified_rows SET chat = ? WHERE chat = ?').run(pn, lid);
+    }
+    db.exec('COMMIT');
+    return !existing || existing.pn === pn;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export function openWebInbox(path) {
   if (path !== ':memory:') {
     path = resolve(path);
@@ -59,13 +101,16 @@ export function openWebInbox(path) {
 }
 
 export function webStatus(db) {
+  const aliases = db.prepare('SELECT lid, pn, source FROM web_contact_aliases WHERE pn = ?');
   return db.prepare(`
-    SELECT id, received_at, delivery, reply, webhook_accepted_at, reply_verified_at
+    SELECT id, chat, received_at, delivery, reply, webhook_accepted_at, reply_verified_at
     FROM web_events ORDER BY seq DESC LIMIT 20
-  `).all().map(({ webhook_accepted_at, reply_verified_at, ...event }) => {
+  `).all().map(({ chat, webhook_accepted_at, reply_verified_at, ...event }) => {
     const detected = Date.parse(event.received_at);
+    const mappings = aliases.all(chat).map(maskedAlias);
     return {
       ...event,
+      ...(mappings.length ? { contactAliases: mappings } : {}),
       detected_to_webhook_ms: webhook_accepted_at === null ? null : webhook_accepted_at - detected,
       detected_to_reply_ms: reply_verified_at === null ? null : reply_verified_at - detected,
     };
@@ -73,6 +118,7 @@ export function webStatus(db) {
 }
 
 export function recordSnapshot(db, snapshot, now = new Date(), options = {}) {
+  if (snapshot.contactAlias && !rememberContactAlias(db, snapshot)) return false;
   if (options.candidate && snapshot.messages.length === 0) return false;
   const seen = db.prepare('SELECT 1 FROM seen WHERE message_id = ?');
   const insert = db.prepare('INSERT OR IGNORE INTO seen VALUES (?, ?)');
@@ -80,6 +126,10 @@ export function recordSnapshot(db, snapshot, now = new Date(), options = {}) {
   db.exec('BEGIN IMMEDIATE');
   let complete = true;
   try {
+    if (!snapshot.contactAlias && !rememberContactAlias(db, snapshot)) {
+      db.exec('ROLLBACK');
+      return false;
+    }
     const storageId = (message) => messageKey(snapshot.chat, message.id);
     const initialized = db.prepare('SELECT 1 FROM seen WHERE chat = ? LIMIT 1').get(snapshot.chat);
     // The last known bubble bounds the live edge. Scrolling back or loading a
@@ -165,7 +215,6 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
   const port = Number(env.WHATSAPP_WEB_PORT ?? '9222');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Set WHATSAPP_WEB_PORT to the Chrome debugging port.');
   const config = webConfig(env);
-  const allowed = (chat) => !config.ignore.has(chat) && (config.scope === 'all' || config.allowed.has(chat));
   if (config.scope === 'listed' && !['web-list', 'web-status', 'web-doctor', 'web-unread'].includes(command) && config.allowed.size === 0) {
     throw new Error('Use web-list, then set WHATSAPP_WEB_CHATS to the approved chat IDs.');
   }
@@ -178,7 +227,6 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
       console.log(JSON.stringify({ chrome: 'unavailable', tabs: [] }, null, 2));
       return;
     }
-    const mask = id => id.replace(/^[^@]+/, name => `***${name.slice(Math.max(1, name.length - 4))}`);
     const tabs = await Promise.all(pages.map(async (target) => {
       try {
         return await withPage(target, async (page) => {
@@ -202,6 +250,7 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
           return { ...login, rows: list?.rowCount ?? 0, rowsWithIds: identities.length,
             rowIdSamples: identities.slice(0, 5).map(mask),
             verifiedIdSamples: snapshot?.chat ? [mask(snapshot.chat)] : [],
+            contactAlias: snapshot?.contactAlias ? maskedAlias(snapshot.contactAlias) : null,
             bubbleIdFormat: snapshot?.idFormat ?? 'none', renderedBubbles: snapshot?.renderedBubbles ?? 0,
             renderedMessageIds: snapshot?.renderedMessageIds ?? 0,
             usableMessageIds: snapshot?.messages?.length ?? 0, messageSource: snapshot?.messageSource ?? null,
@@ -229,6 +278,12 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
   }
 
   const db = openWebInbox(path);
+  const allowed = (chat) => {
+    if (!chat) return false;
+    const identities = [chat, ...linkedLids(db, chat)];
+    return !identities.some(id => config.ignore.has(id)) &&
+      (config.scope === 'all' || identities.some(id => config.allowed.has(id)));
+  };
   try {
     db.prepare("UPDATE web_events SET reply = 'unknown' WHERE reply IN ('preparing', 'sending') AND reply_started_at <= ?")
       .run(Date.now() - 30_000);
@@ -241,7 +296,8 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
       process.once('SIGTERM', stop);
       async function deliver(event) {
         let state = 'accepted';
-        if (allowed(event.chat)) {
+        const chat = db.prepare('SELECT chat FROM web_events WHERE id = ?').get(event.id)?.chat;
+        if (allowed(chat)) {
           try { await send(notificationFrom(event)); } catch { state = 'held'; }
         } else {
           state = 'held';
@@ -304,13 +360,14 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
             } else {
               const scans = await Promise.allSettled(pages.map(target => withPage(target, async (page) => {
                 const snapshot = await page.snapshot();
-                if (!snapshot || !allowed(snapshot.chat)) return null;
+                if (!snapshot?.chat || !rememberContactAlias(db, snapshot) || !allowed(snapshot.chat)) return null;
                 recordSnapshot(db, snapshot);
                 wake();
                 return snapshot.chat;
               })));
               const readable = new Set(scans.flatMap(scan => scan.status === 'fulfilled' && scan.value ? [scan.value] : []));
-              const missing = [...config.allowed].some(chat => allowed(chat) && !readable.has(chat));
+              const missing = [...config.allowed].some(chat => allowed(chat) && !readable.has(chat) &&
+                ![...readable].some(id => linkedLids(db, id).includes(chat)));
               if (missing) faultEvent(readable.size ? 'some_chats_unavailable' : 'no_readable_approved_chat');
               else clearFault();
             }
@@ -338,15 +395,19 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
         `).all();
         const pendingCandidates = db.prepare('SELECT count(*) AS total FROM web_candidates').get().total;
         const parkedCandidates = db.prepare('SELECT count(*) AS total FROM web_candidates WHERE attempts >= 6').get().total;
-        console.log(JSON.stringify({ scope: config.scope, owners: [...config.owners], replyPolicy: config.replyPolicy, runtime,
-          pendingCandidates, parkedCandidates, chats, events }, null, 2));
+        const contactAliases = db.prepare('SELECT lid, pn, source FROM web_contact_aliases ORDER BY rowid DESC LIMIT 20')
+          .all().map(maskedAlias);
+        console.log(JSON.stringify({ scope: config.scope, owners: [...config.owners].map(mask), replyPolicy: config.replyPolicy, runtime,
+          pendingCandidates, parkedCandidates, chats: chats.map(item => ({ ...item, chat: mask(item.chat) })),
+          contactAliases, events }, null, 2));
       } else {
         console.log(JSON.stringify(events, null, 2));
       }
       return;
     }
     const event = db.prepare('SELECT * FROM web_events WHERE id = ?').get(id);
-    if (!event || !allowed(event.chat)) throw new Error('Unknown or unapproved event.');
+    const requiresBrowser = command === 'web-read' || command === 'web-reply';
+    if (!event || (!requiresBrowser && !allowed(event.chat))) throw new Error('Unknown or unapproved event.');
     const context = db.prepare('SELECT messages, approved_at FROM web_context WHERE event_id = ?').get(id);
     if (command === 'web-approve') {
       if (!validApproval(config, await readText())) throw new Error('Owner approval token was not accepted.');
@@ -380,46 +441,56 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
     }
     const text = command === 'web-reply' ? await readText() : undefined;
     const approved = ownerApproved && context?.approved_at > Date.now() - 10 * 60_000;
-    if (command === 'web-reply' && !mayReply(config, event.chat, approved)) throw new Error('Reply denied by the configured chat policy.');
     const pages = await targets(port);
     if (config.scope === 'all' && pages.length !== 1) throw new Error('All-chats mode requires exactly one WhatsApp Web tab.');
     const messages = context ? JSON.parse(context.messages) : null;
-    const messageIds = new Set(messages ? messages.map(message => message.id) : [event.message_id]);
+    const messageIds = messages ? messages.map(message => message.id) : [event.message_id];
     const lookup = async () => {
       let mayHaveWritten = false;
+      let policyDenied = false;
       for (const target of pages) {
         try {
           const handled = await withPage(target, async (page) => {
+            const expectedChat = db.prepare('SELECT chat FROM web_events WHERE id = ?').get(id)?.chat;
             const prior = await page.snapshot({ fresh: true });
             const originalRows = config.scope === 'all' && !prior?.chat
               ? (await page.chatList())?.rows?.filter(row => row.active) : null;
             const restoreHint = originalRows?.length === 1 ? originalRows[0].id : null;
             try {
-              const snapshot = config.scope === 'all' && prior?.chat !== event.chat
-                ? await openVerifiedChat(page, event.chat, verifiedHint(db, event.chat)) : prior;
-              if (snapshot?.chat !== event.chat) return false;
+              const snapshot = config.scope === 'all' && prior?.chat !== expectedChat
+                ? await openVerifiedChat(page, expectedChat, verifiedHint(db, expectedChat)) : prior;
+              if (!snapshot?.chat || (snapshot.chat !== expectedChat && snapshot.contactAlias?.lid !== expectedChat) ||
+                !rememberContactAlias(db, snapshot) || !allowed(snapshot.chat)) return false;
+              const chat = snapshot.chat;
+              const aliases = linkedLids(db, chat);
+              if (command === 'web-reply' && !mayReply(config, chat, approved, aliases)) {
+                policyDenied = true;
+                return false;
+              }
               if (command === 'web-read' && messages) {
-                const latest = messages.at(-1);
-                console.log(JSON.stringify({ id, chatId: event.chat, ...chatAccess(config, event.chat),
+                const canonicalMessages = messages.map(message => aliases.includes(message.chat)
+                  ? { ...message, chat, senderId: message.outgoing ? null : chat } : message);
+                const latest = canonicalMessages.at(-1);
+                console.log(JSON.stringify({ id, chatId: chat, ...chatAccess(config, chat),
                   senderId: latest.senderId ?? null, senderName: latest.senderName ?? null,
-                  replyAllowed: mayReply(config, event.chat, false), messageIds: [...messageIds],
-                  text: messages.map(message => message.text).filter(Boolean).join('\n'), messages }));
+                  replyAllowed: mayReply(config, chat, false, aliases), messageIds,
+                  text: canonicalMessages.map(message => message.text).filter(Boolean).join('\n'), messages: canonicalMessages }));
                 return true;
               }
-              const message = snapshot?.chat === event.chat &&
-                snapshot.messages.findLast(item => messageIds.has(item.id) && !item.outgoing);
+              const keys = new Set(messageIds.map(messageId => messageKey(chat, messageId)));
+              const message = snapshot.messages.findLast(item => !item.outgoing && keys.has(messageKey(chat, item.id)));
               if (!message) return false;
               if (command === 'web-read') {
-                console.log(JSON.stringify({ id, chatId: event.chat, ...chatAccess(config, event.chat),
+                console.log(JSON.stringify({ id, chatId: chat, ...chatAccess(config, chat),
                   senderId: message.senderId ?? null, senderName: message.senderName ?? null,
-                  replyAllowed: mayReply(config, event.chat, false), messageIds: [message.id], text: message.text }));
+                  replyAllowed: mayReply(config, chat, false, aliases), messageIds: [message.id], text: message.text }));
                 return true;
               }
               mayHaveWritten = true;
-              await replyToMessage(db, page, event, message, text, approved);
+              await replyToMessage(db, page, { ...event, chat }, message, text, approved);
               return true;
             } finally {
-              if (config.scope === 'all' && prior?.chat && prior.chat !== event.chat) {
+              if (config.scope === 'all' && prior?.chat && prior.chat !== expectedChat && prior.contactAlias?.lid !== expectedChat) {
                 try {
                   if (!await openVerifiedChat(page, prior.chat, verifiedHint(db, prior.chat))) throw new Error();
                 } catch {
@@ -433,10 +504,12 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
             }
           });
           if (handled) return;
+          if (policyDenied) break;
         } catch (error) {
           if (mayHaveWritten || config.scope === 'all') throw error;
         }
       }
+      if (policyDenied) throw new Error('Reply denied by the configured chat policy.');
       db.prepare("UPDATE web_events SET reply = 'held' WHERE id = ? AND reply = 'ready' AND delivery IN ('sending', 'accepted')").run(id);
       throw new Error('The original incoming message is no longer visible in an approved tab.');
     };
@@ -493,21 +566,25 @@ export async function scanAll(db, page, allowed) {
   const list = await page.chatList();
   if (!list || list.fault) return list?.fault ?? 'wrong_page';
   const current = await page.snapshot();
+  const currentIdentityOk = current?.chat && rememberContactAlias(db, current);
   const rowChat = row => row.chat ?? (row.id.startsWith('hint:') ? null : row.id);
   const activeRows = list.rows.filter(row => row.active);
   const activeRow = activeRows.length === 1 ? activeRows[0] : null;
-  const verifiedOriginal = current?.chat && (list.rows.find(row => rowChat(row) === current.chat) ??
+  const verifiedOriginal = currentIdentityOk && (list.rows.find(row => rowChat(row) === current.chat ||
+    rowChat(row) === current.contactAlias?.lid) ??
     (activeRow && !rowChat(activeRow) ? activeRow : null));
   if (verifiedOriginal) rememberVerifiedRow(db, verifiedOriginal, current.chat);
   const originalHint = verifiedOriginal?.id ?? (current?.chat ? verifiedHint(db, current.chat) : activeRow?.id);
   const candidates = chatCandidates(db, list.rows);
-  const changedHere = current?.chat
-    ? candidates.find(row => row.id === originalHint || rowChat(row) === current.chat) : null;
-  if (current?.chat && allowed(current.chat)) {
+  const changedHere = currentIdentityOk
+    ? candidates.find(row => row.id === originalHint || rowChat(row) === current.chat ||
+      rowChat(row) === current.contactAlias?.lid) : null;
+  if (currentIdentityOk && allowed(current.chat)) {
     const complete = recordSnapshot(db, current, new Date(), { batch: true, candidate: !!changedHere, unread: changedHere?.unreadDelta });
     if (changedHere) acknowledgeRow(db, changedHere, complete);
   }
   let fault = list.rowCount > list.rows.length ? 'some_chat_rows_ambiguous' : '';
+  if (current?.chat && !currentIdentityOk) fault ||= 'contact_alias_unverified';
   if (!current?.chat && activeRow && candidates.some(row => row.id === activeRow.id)) fault ||= 'open_chat_unverified';
   if (current?.renderedBubbles && !current.chat) fault ||= 'open_chat_unverified';
   else if (current?.renderedBubbles && !current.messages.length) fault ||= 'open_chat_message_ids_unavailable';
@@ -521,7 +598,7 @@ export async function scanAll(db, page, allowed) {
       // the authority for storing the event, even when a display name changes.
       navigated = true;
       const snapshot = await openVerifiedChat(page, expected, row.id);
-      if (!snapshot) {
+      if (!snapshot || !rememberContactAlias(db, snapshot)) {
         fault = 'candidate_chat_unverified';
         acknowledgeRow(db, row, false);
         continue;
