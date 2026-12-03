@@ -273,34 +273,104 @@ test('reply refuses a changed chat before touching the browser', async () => {
   await assert.rejects(sendReply(page, msg('incoming'), 'reply', assert.fail), /original incoming message/);
 });
 
+test('a composer hold stays visible while the next message can be delivered', () => {
+  const db = openWebInbox(':memory:');
+  try {
+    recordSnapshot(db, snapshot(msg('old')));
+    recordSnapshot(db, snapshot(msg('old'), msg('first'), msg('next')));
+    const first = claimDelivery(db);
+    db.prepare("UPDATE web_events SET delivery = 'accepted', reply = 'held' WHERE id = ?").run(first.id);
+    assert.equal(claimDelivery(db), undefined, 'an identity hold still blocks the chat');
+    db.prepare("UPDATE web_events SET reply_block_reason = 'composer' WHERE id = ?").run(first.id);
+    assert.equal(webStatus(db).find(event => event.id === first.id).reply_block_reason, 'composer');
+    const next = claimDelivery(db);
+    assert.equal(next.chat, chat);
+    assert.notEqual(next.id, first.id);
+  } finally {
+    db.close();
+  }
+});
+
 test('only commits a verified reply after marking the send as uncertain', async () => {
   const calls = [];
   let snapshots = 0;
   const page = {
     snapshot: async () => ++snapshots === 1 ? snapshot(msg('incoming')) : snapshot(msg('incoming'), msg('out', true, 'reply')),
+    call: async (method, params) => {
+      assert.equal(method, 'Input.insertText');
+      assert.deepEqual(params, { text: 'reply' });
+      calls.push('insert');
+    },
     evaluate: async (script) => {
-      if (script.includes('button.click()')) calls.push('click');
-      if (script.includes("document.execCommand('insertText'")) calls.push('insert');
+      calls.push(script.includes('button.click()') ? 'click' : script.includes('return ready();') ? 'ready' : 'focus');
       return true;
     },
   };
   assert.equal(await sendReply(page, msg('incoming'), 'reply', () => calls.push('mark')), 'sent');
-  assert.deepEqual(calls, ['insert', 'mark', 'click']);
+  assert.deepEqual(calls, ['focus', 'insert', 'ready', 'mark', 'click']);
+});
+
+test('a composer that never exposes an enabled Send control is held before marking the send', async () => {
+  const page = {
+    snapshot: async () => snapshot(msg('incoming')),
+    call: async () => {},
+    evaluate: async script => {
+      assert.doesNotMatch(script, /button\.click\(\)/);
+      return !script.includes('return ready();');
+    },
+  };
+  assert.equal(await sendReply(page, msg('incoming'), 'reply', assert.fail, Date.now() + 100), 'blocked');
+});
+
+test('an aria-only Send control accepts normalized text after replacing the microphone', async () => {
+  for (const sendLabel of ['Send', 'שלח']) {
+    let label = 'Voice message';
+    let sent = false;
+    let marked = false;
+    const button = {
+      getAttribute: key => key === 'aria-label' ? label : null,
+      getClientRects: () => [{}],
+      closest: () => null,
+      matches: () => false,
+      querySelector: () => null,
+      click() { assert.ok(marked); sent = true; },
+    };
+    const composer = {
+      innerText: '\n',
+      isConnected: true,
+      closest: () => ({ querySelectorAll: () => [button] }),
+      focus() { document.activeElement = this; },
+    };
+    const bubble = { getAttribute: key => key === 'data-id' ? 'incoming' : null,
+      closest: () => true, isConnected: true };
+    const main = { querySelector: () => null,
+      querySelectorAll: selector => selector.startsWith('footer') ? [composer] : [bubble] };
+    const document = { querySelector: selector => selector === '#main' ? main : null };
+    const page = {
+      snapshot: async () => snapshot(msg('incoming'), ...(sent ? [msg('out', true, 'Line 1\nLine 2')] : [])),
+      call: async () => { composer.innerText = 'Line 1\r\nLine 2\u200b\n'; label = sendLabel; },
+      evaluate: async script => runInNewContext(script, { document, window: {},
+        location: { origin: 'https://web.whatsapp.com' } }),
+    };
+    assert.equal(await sendReply(page, msg('incoming'), 'Line 1\nLine 2', () => { marked = true; }), 'sent');
+  }
 });
 
 test('an expired reply claim prevents the send click', async () => {
   const calls = [];
   const page = {
     snapshot: async () => snapshot(msg('incoming')),
+    call: async () => {},
     evaluate: async (script) => {
-      calls.push(script.includes('button.click()') ? 'click' : 'insert');
+      if (script.includes('button.click()')) calls.push('click');
+      if (script.includes('return ready();')) calls.push('ready');
       return true;
     },
   };
   await assert.rejects(sendReply(page, msg('incoming'), 'reply', () => {
     throw new Error('claim expired');
   }), /claim expired/);
-  assert.deepEqual(calls, ['insert']);
+  assert.deepEqual(calls, ['ready']);
 });
 
 test('a chat change after the click makes the send uncertain without clicking again', async () => {
@@ -308,6 +378,7 @@ test('a chat change after the click makes the send uncertain without clicking ag
   let clicks = 0;
   const page = {
     snapshot: async () => ++snapshots === 1 ? snapshot(msg('incoming')) : { chat: 'different@c.us' },
+    call: async () => {},
     evaluate: async (script) => {
       if (script.includes('button.click()')) clicks++;
       return true;
@@ -324,8 +395,9 @@ test('a bare-message reply re-verifies identity before posting', async () => {
     snapshot: async () => ++snapshots === 1
       ? { ...snapshot(msg('3AFIXTURE')), token: 'fixture', idFormat: 'bare' }
       : { ...snapshot(msg('3AFIXTURE')), chat: 'unexpected@c.us', token: 'other', idFormat: 'bare' },
+    call: async () => calls.push('insert'),
     evaluate: async (script) => {
-      calls.push(script.includes('button.click()') ? 'click' : 'insert');
+      if (script.includes('button.click()')) calls.push('click');
       return true;
     },
   };

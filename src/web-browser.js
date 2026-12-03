@@ -131,7 +131,30 @@ export function readActiveStore(readMessages = true, readUnread = false, lidHint
   return { ...result, chat, activeSource, messages, contactAlias };
 }
 
-export function readPage(contactAction = null, options = {}, readStore = () => ({})) {
+function normalizeComposerText(text) {
+  return text.replace(/\r\n?/g, '\n').replace(/[\u200b\ufeff]/g, '').trim();
+}
+
+function replyControls(main) {
+  const composers = main?.querySelectorAll('footer [contenteditable="true"][role="textbox"]');
+  const composer = composers?.length === 1 ? composers[0] : null;
+  const controls = [...(composer?.closest('footer')?.querySelectorAll('button, [role="button"]') ?? [])];
+  const label = button => button.getAttribute('aria-label')?.trim().toLowerCase();
+  const visible = button => button.getClientRects().length > 0 && !button.closest('[hidden], [aria-hidden="true"]');
+  const candidates = controls.filter(visible).flatMap(button => {
+    if (['send', 'שלח'].includes(label(button))) return [{ button, source: 'aria-label' }];
+    const marker = '[data-icon="send"], [data-testid="send"], [data-testid="compose-btn-send"]';
+    if (button.matches(marker) || button.querySelector(marker)) return [{ button, source: 'send-marker' }];
+    return [];
+  });
+  const { button, source } = candidates.length === 1 ? candidates[0] : {};
+  const sendEnabled = !!button && !button.matches(':disabled') && !button.closest('[aria-disabled="true"], [inert]');
+  const voiceVisible = controls.some(button => visible(button) && ['voice message', 'הודעה קולית'].includes(label(button)));
+  return { composer, button, source: source ?? null, sendEnabled, voiceVisible };
+}
+
+export function readPage(contactAction = null, options = {}, readStore = () => ({}),
+  controls = () => ({}), normalizeText = text => text.trim()) {
   if (location.origin !== 'https://web.whatsapp.com') return null;
   const navigationHint = new URLSearchParams(location.search ?? '').has('phone') || !!location.hash;
   const selectedRow = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
@@ -260,6 +283,11 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
     identityEvidence: { contactInfo: !!(evidence(contactDrawer).length ||
       (!groupDrawer && directDrawer && phones(contactDrawer).length)), header: !!(phones(header).length || evidence(header).length),
       renderedMessageId: bubbleChats.length === 1, activeStore: !!store.chat }, identitySource: null };
+  if (options.readOnly) {
+    const { composer, source, sendEnabled, voiceVisible } = controls(main);
+    structure.replyControls = { composerFound: !!composer, composerEmpty: composer ? !normalizeText(composer.innerText) : null,
+      sendButtonSource: source ?? null, sendButtonEnabled: !!sendEnabled, voiceMessageVisible: !!voiceVisible };
+  }
   if (groupDrawer && !groups.length && !bubbleChats.some(id => id.endsWith('@g.us')) && !store.chat?.endsWith('@g.us')) return structure;
   if (groups.length > 1 || directPhones.length > 1 || bubbleChats.length > 1 ||
     (groups.length && directPhones.length)) return structure;
@@ -423,7 +451,8 @@ export async function withPage(target, work) {
       });
     }
     const evaluate = async (expression) => (await call('Runtime.evaluate', { expression, returnByValue: true })).result.value;
-    const dom = (action, options) => evaluate(`(${readPage.toString()})(${JSON.stringify(action)}, ${JSON.stringify(options)}, ${readActiveStore.toString()})`);
+    const dom = (action, options) => evaluate(`(${readPage.toString()})(${JSON.stringify(action)}, ${JSON.stringify(options)},
+      ${readActiveStore.toString()}, ${replyControls.toString()}, ${normalizeComposerText.toString()})`);
     const unreadChats = () => evaluate(`location.origin === ${JSON.stringify(site)}
       ? (${readActiveStore.toString()})(false, true) : null`);
     const chatList = (chat = null) => evaluate(`(() => {
@@ -469,6 +498,8 @@ export async function withPage(target, work) {
 
 export async function sendReply(page, incoming, text, markSending, deadline = Infinity) {
   const expected = JSON.stringify(incoming.id);
+  const draft = normalizeComposerText(text);
+  if (!draft) return 'blocked';
   let before = await page.snapshot({ fresh: true });
   if (before?.chat !== incoming.chat || !before.messages.some(message => message.id === incoming.id && !message.outgoing)) {
     throw new ChatVerificationError('The original incoming message must be visible in the verified chat.');
@@ -503,18 +534,25 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
     const store = (storeChat || alias) && (${readActiveStore.toString()})(!!storeChat, false, alias?.lid);
     if ((storeChat && store.chat !== storeChat) || (alias && store.contactAlias?.pn !== alias.pn)) return null;
     const storeMessage = store && store.chat === storeChat && store.messages.some(message => message.id === ${expected} && !message.outgoing);
-    const composer = main.querySelector('footer [contenteditable="true"][role="textbox"]');
-    if ((!message && !storeMessage) || !composer) return null;
+    if (!message && !storeMessage) return null;
+    const { composer, button, sendEnabled } = (${replyControls.toString()})(main);
+    if (!composer || Date.now() >= ${deadline}) return false;
+    const normalize = ${normalizeComposerText.toString()};
+    const ready = () => sendEnabled && normalize(composer.innerText) === ${JSON.stringify(draft)};
     ${action}
   })()`;
-  const inserted = await page.evaluate(inspect(`
-    if (Date.now() >= ${deadline} || composer.innerText.trim()) return false;
+  const focused = await page.evaluate(inspect(`
+    if (normalize(composer.innerText)) return false;
     composer.focus();
-    if (document.activeElement !== composer || !composer.isConnected || (message && !message.isConnected)) return false;
-    return document.execCommand('insertText', false, ${JSON.stringify(text)});
+    return document.activeElement === composer && composer.isConnected && (!message || message.isConnected);
   `));
-  if (inserted === null) throw new ChatVerificationError('Chat verification expired before typing.');
-  if (!inserted) throw new Error('The correct chat and an empty composer are required.');
+  if (focused === null) throw new ChatVerificationError('Chat verification expired before typing.');
+  if (!focused) return 'blocked';
+  try {
+    await page.call('Input.insertText', { text });
+  } catch {
+    return 'blocked';
+  }
   if (before.contactAlias || before.idFormat === 'bare' || before.idFormat === 'mixed' || before.messageSource === 'active_store') {
     const lid = before.contactAlias?.lid;
     before = await page.snapshot({ fresh: true });
@@ -522,12 +560,17 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
       throw new ChatVerificationError('Chat identity changed before sending.');
     }
   }
+  const readyBy = Math.min(deadline, Date.now() + 1500);
+  while (true) {
+    const ready = await page.evaluate(inspect('return ready();'));
+    if (ready === null) throw new ChatVerificationError('Chat identity changed before sending.');
+    if (ready) break;
+    if (Date.now() >= readyBy) return 'blocked';
+    await delay(75);
+  }
   markSending();
   const clicked = await page.evaluate(inspect(`
-    if (Date.now() >= ${deadline} || composer.innerText.replace(/\\r\\n/g, '\\n') !== ${JSON.stringify(text)}) return false;
-    const icon = main.querySelector('footer [data-icon="send"]');
-    const button = icon?.closest('button,[role="button"]');
-    if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+    if (!ready()) return false;
     button.click();
     return true;
   `));
@@ -538,7 +581,8 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
     const latest = await page.snapshot();
     if (latest?.chat !== incoming.chat) break;
     if (before.messageSource && latest.messageSource !== before.messageSource) continue;
-    if (latest.messages.some(message => message.outgoing && !previous.has(message.id) && message.text === text)) return 'sent';
+    if (latest.messages.some(message => message.outgoing && !previous.has(message.id) &&
+      typeof message.text === 'string' && normalizeComposerText(message.text) === draft)) return 'sent';
   }
   return 'unknown';
 }

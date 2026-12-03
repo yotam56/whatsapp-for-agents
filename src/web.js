@@ -78,12 +78,13 @@ export function openWebInbox(path) {
         message_id TEXT NOT NULL, received_at TEXT NOT NULL,
         delivery TEXT NOT NULL DEFAULT 'pending', attempted_at INTEGER,
         reply TEXT NOT NULL DEFAULT 'ready', reply_started_at INTEGER,
-        webhook_accepted_at INTEGER, reply_verified_at INTEGER
+        webhook_accepted_at INTEGER, reply_verified_at INTEGER, reply_block_reason TEXT
       );
     `);
     const columns = new Set(db.prepare('PRAGMA table_info(web_events)').all().map(column => column.name));
     if (!columns.has('webhook_accepted_at')) db.exec('ALTER TABLE web_events ADD COLUMN webhook_accepted_at INTEGER');
     if (!columns.has('reply_verified_at')) db.exec('ALTER TABLE web_events ADD COLUMN reply_verified_at INTEGER');
+    if (!columns.has('reply_block_reason')) db.exec('ALTER TABLE web_events ADD COLUMN reply_block_reason TEXT');
     installScope(db);
     if (!db.prepare("SELECT 1 FROM web_runtime WHERE key = 'canonical_message_ids'").get()) {
       const insert = db.prepare('INSERT OR IGNORE INTO seen VALUES (?, ?)');
@@ -103,13 +104,14 @@ export function openWebInbox(path) {
 export function webStatus(db) {
   const aliases = db.prepare('SELECT lid, pn, source FROM web_contact_aliases WHERE pn = ?');
   return db.prepare(`
-    SELECT id, chat, received_at, delivery, reply, webhook_accepted_at, reply_verified_at
+    SELECT id, chat, received_at, delivery, reply, webhook_accepted_at, reply_verified_at, reply_block_reason
     FROM web_events ORDER BY seq DESC LIMIT 20
-  `).all().map(({ chat, webhook_accepted_at, reply_verified_at, ...event }) => {
+  `).all().map(({ chat, webhook_accepted_at, reply_verified_at, reply_block_reason, ...event }) => {
     const detected = Date.parse(event.received_at);
     const mappings = aliases.all(chat).map(maskedAlias);
     return {
       ...event,
+      ...(reply_block_reason ? { reply_block_reason } : {}),
       ...(mappings.length ? { contactAliases: mappings } : {}),
       detected_to_webhook_ms: webhook_accepted_at === null ? null : webhook_accepted_at - detected,
       detected_to_reply_ms: reply_verified_at === null ? null : reply_verified_at - detected,
@@ -203,7 +205,8 @@ export function claimDelivery(db) {
         AND NOT EXISTS (
           SELECT 1 FROM web_events AS active WHERE active.chat = pending.chat
             AND (active.delivery = 'sending' OR (active.delivery IN ('accepted', 'held')
-              AND active.reply IN ('ready', 'preparing', 'sending', 'unknown', 'held')))
+              AND (active.reply IN ('ready', 'preparing', 'sending', 'unknown')
+                OR (active.reply = 'held' AND active.reply_block_reason IS NULL))))
         )
       ORDER BY pending.seq LIMIT 1
     ) AND (SELECT count(*) FROM web_events WHERE delivery = 'sending') < 4
@@ -251,6 +254,8 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
             rowIdSamples: identities.slice(0, 5).map(mask),
             verifiedIdSamples: snapshot?.chat ? [mask(snapshot.chat)] : [],
             contactAlias: snapshot?.contactAlias ? maskedAlias(snapshot.contactAlias) : null,
+            replyControls: snapshot?.replyControls ?? { composerFound: false, composerEmpty: null,
+              sendButtonSource: null, sendButtonEnabled: false, voiceMessageVisible: false },
             bubbleIdFormat: snapshot?.idFormat ?? 'none', renderedBubbles: snapshot?.renderedBubbles ?? 0,
             renderedMessageIds: snapshot?.renderedMessageIds ?? 0,
             usableMessageIds: snapshot?.messages?.length ?? 0, messageSource: snapshot?.messageSource ?? null,
@@ -528,20 +533,23 @@ async function replyToMessage(db, page, event, message, text, approved) {
   const lock = db.prepare(`
     UPDATE web_events SET reply = 'preparing', reply_started_at = ?
     WHERE id = ? AND reply = 'ready' AND delivery IN ('sending', 'accepted')
-      AND NOT EXISTS (SELECT 1 FROM web_events WHERE chat = ? AND reply IN ('preparing', 'sending', 'unknown', 'held'))
+      AND NOT EXISTS (
+        SELECT 1 FROM web_events WHERE chat = ? AND (reply IN ('preparing', 'sending', 'unknown')
+          OR (reply = 'held' AND reply_block_reason IS NULL))
+      )
   `);
   if (!lock.run(startedAt, event.id, event.chat).changes) {
     throw new Error('This event is not ready or the chat has a held reply.');
   }
   const update = db.prepare(`
-    UPDATE web_events SET reply = ?, reply_verified_at = ?
+    UPDATE web_events SET reply = ?, reply_verified_at = ?, reply_block_reason = ?
     WHERE id = ? AND reply_started_at = ? AND reply = ?
   `);
   let started = false;
   let state;
   try {
     state = await sendReply(page, message, text, () => {
-      if (!update.run('sending', null, event.id, startedAt, 'preparing').changes) {
+      if (!update.run('sending', null, null, event.id, startedAt, 'preparing').changes) {
         throw new Error('The reply claim expired. No send was attempted.');
       }
       started = true;
@@ -549,14 +557,16 @@ async function replyToMessage(db, page, event, message, text, approved) {
     }, startedAt + 30_000);
   } catch (error) {
     update.run(started ? 'unknown' : error instanceof ChatVerificationError ? 'held' : 'ready',
-      null, event.id, startedAt, started ? 'sending' : 'preparing');
+      null, null, event.id, startedAt, started ? 'sending' : 'preparing');
     if (started) throw new Error('Reply outcome unknown. Review WhatsApp Web before any further reply.');
     throw error;
   }
-  if (!update.run(state === 'blocked' ? 'ready' : state, state === 'sent' ? Date.now() : null,
-    event.id, startedAt, 'sending').changes) throw new Error('The reply claim expired during delivery. Check WhatsApp Web.');
+  if (!update.run(state === 'blocked' ? 'held' : state, state === 'sent' ? Date.now() : null,
+    state === 'blocked' ? 'composer' : null, event.id, startedAt, started ? 'sending' : 'preparing').changes) {
+    throw new Error('The reply claim expired during delivery. Check WhatsApp Web.');
+  }
   if (state !== 'sent') throw new Error(state === 'blocked'
-    ? 'Send blocked. Check the composer and chat in WhatsApp Web.'
+    ? 'Send blocked and held without sending. Check for a draft or unavailable Send button in WhatsApp Web.'
     : state === 'held' ? 'Chat identity changed. Reply held without sending.'
       : 'Reply outcome unknown. Review WhatsApp Web before any further reply.');
   console.log('Reply verified in WhatsApp Web.');
