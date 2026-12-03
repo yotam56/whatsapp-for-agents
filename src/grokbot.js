@@ -36,11 +36,12 @@ export function grokBotSender({ url, key }, send = fetch) {
         signal: AbortSignal.timeout(10_000),
       });
     } catch {
-      throw new Error('Could not confirm webhook delivery. Check the routine history before retrying.');
+      throw Object.assign(new Error('Could not confirm webhook delivery. Check the routine history before retrying.'), { retryable: true });
     }
     void response.body?.cancel().catch(() => {});
     if (response.status !== 200) {
-      throw new Error(`Grok Bot returned HTTP ${response.status}. Check the routine settings and run history.`);
+      throw Object.assign(new Error(`Grok Bot returned HTTP ${response.status}. Check the routine settings and run history.`),
+        { retryable: response.status === 429 || response.status >= 500 });
     }
   };
 }

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { dirname, resolve } from 'node:path';
 import { writeFileSync } from 'node:fs';
 import { loadEnvFile, stdin, stdout } from 'node:process';
 import { grokBotSender, notificationFrom } from '../src/grokbot.js';
@@ -13,7 +14,8 @@ const help = `Usage: whatsapp-for-agents [--env-file FILE] COMMAND
   web-read ID          Read the exact incoming message for an event.
   web-reply ID         Reply with UTF-8 text from standard input.
   web-approve ID       Record one owner-approved reply using an approval token on stdin.
-  web-status           Inspect recent browser events.
+  web-status           Inspect watcher health and browser events.
+  web-retry ID         Requeue a held browser webhook.
   web-complete ID      Complete an active event without replying.
   web-resolve ID       Release a reviewed event without resending.
   preview              Print a notification read from standard input.
@@ -41,9 +43,11 @@ async function readNotification() {
 }
 
 async function run(args) {
+  let envDirectory;
   if (args[0] === '--env-file') {
     if (!args[1]) throw new Error('Provide the environment file path after --env-file.');
     loadEnvFile(args[1]);
+    envDirectory = dirname(resolve(args[1]));
     args = args.slice(2);
   }
   if (args.length === 0 || (args.length === 1 && ['--help', '-h'].includes(args[0]))) {
@@ -63,6 +67,7 @@ WHATSAPP_WEB_CHATS=
 # WHATSAPP_WEB_IGNORE=
 # WHATSAPP_WEB_NO_REPLY=
 # WHATSAPP_WEB_APPROVAL_HASH=
+# WHATSAPP_WEB_CHROME_CMD=["google-chrome","--remote-debugging-address=127.0.0.1","--remote-debugging-port=9222","https://web.whatsapp.com/"]
 `, { flag: 'wx', mode: 0o600 });
       console.log(`Created private configuration at ${path}.`);
     } catch (error) {
@@ -71,13 +76,15 @@ WHATSAPP_WEB_CHATS=
     }
     return;
   }
-  const webCommands = ['web-list', 'web-doctor', 'web-unread', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve', 'web-complete', 'web-approve'];
+  const webCommands = ['web-list', 'web-doctor', 'web-unread', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve', 'web-complete', 'web-approve', 'web-retry'];
   if (webCommands.includes(command)) {
     const approved = command === 'web-reply' && args[2] === '--approved-by-owner';
-    const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete', 'web-approve'].includes(command);
+    const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete', 'web-approve', 'web-retry'].includes(command);
     if (args.length !== (approved ? 3 : needsId ? 2 : 1)) throw new Error('Invalid browser command arguments.');
     const { runWeb } = await import('../src/web.js');
-    await runWeb(command, id, process.env, configuredSender, async () => {
+    const env = { ...process.env };
+    if (envDirectory) env.WHATSAPP_WEB_DB = resolve(envDirectory, env.WHATSAPP_WEB_DB ?? '.whatsapp-for-agents/web.sqlite');
+    process.exitCode = await runWeb(command, id, env, configuredSender, async () => {
       if (stdin.isTTY) throw new Error('Pipe a reply to standard input.');
       let reply = '';
       stdin.setEncoding('utf8');
