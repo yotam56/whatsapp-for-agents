@@ -10,6 +10,6 @@ The process that runs `whatsapp-for-agents` holds a logged-in WhatsApp session: 
 
 - There are no npm dependencies.
 - The only connections are CDP to Chrome on `127.0.0.1` and HTTPS POSTs to your configured webhook. No telemetry, analytics, update checks or crash reporting. A test enforces which modules may use network APIs.
-- It never reads, copies or uploads the Chrome profile or WhatsApp keys. Message content goes only to your webhook. The SQLite file is mode 0600.
+- It never reads, copies or uploads the Chrome profile or WhatsApp keys. Message content goes only to your webhook. The SQLite file is mode 0600 on macOS and Linux; Windows ignores POSIX modes, so keep the file inside your user profile, where its ACLs apply.
 - It opens no listening port. Keep Chrome's debugging port bound to `127.0.0.1`: it controls the whole browser profile.
 - The webhook key is required and never generated for you. Treat it and the env file as secrets.

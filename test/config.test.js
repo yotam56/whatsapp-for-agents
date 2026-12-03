@@ -8,11 +8,11 @@ const files = contents => ({
     if (!(path in contents)) throw new Error('ENOENT');
     return contents[path];
   },
-  cwd: '/work',
+  cwd: resolve('/work'),
 });
 
 test('--env-file works anywhere and as --env-file=FILE', () => {
-  const opts = files({ '/work/a.env': 'WHATSAPP_WEB_PORT=1111\n' });
+  const opts = files({ [resolve('/work/a.env')]: 'WHATSAPP_WEB_PORT=1111\n' });
   const a = loadConfig(['watch', '--env-file', 'a.env'], {}, opts);
   assert.equal(a.port, 1111);
   assert.deepEqual(a.args, ['watch']);
@@ -22,7 +22,7 @@ test('--env-file works anywhere and as --env-file=FILE', () => {
 });
 
 test('file values override env', () => {
-  const opts = files({ '/work/a.env': 'WHATSAPP_WEB_PORT=1111\n' });
+  const opts = files({ [resolve('/work/a.env')]: 'WHATSAPP_WEB_PORT=1111\n' });
   assert.equal(loadConfig(['--env-file', 'a.env'], { WHATSAPP_WEB_PORT: '2222' }, opts).port, 1111);
   assert.equal(loadConfig([], { WHATSAPP_WEB_PORT: '2222' }, opts).port, 2222);
   assert.equal(loadConfig([], {}, opts).port, 9222);
@@ -36,9 +36,9 @@ test('GROKBOT aliases work and warn', () => {
 });
 
 test('relative DB resolves against env file dir, else cwd', () => {
-  const opts = files({ '/etc/app/a.env': 'WHATSAPP_WEB_DB=data/w.sqlite\n' });
-  assert.equal(loadConfig(['--env-file', '/etc/app/a.env'], {}, opts).dbPath, '/etc/app/data/w.sqlite');
-  assert.equal(loadConfig([], { WHATSAPP_WEB_DB: 'w.sqlite' }, opts).dbPath, '/work/w.sqlite');
+  const opts = files({ [resolve('/etc/app/a.env')]: 'WHATSAPP_WEB_DB=data/w.sqlite\n' });
+  assert.equal(loadConfig(['--env-file', '/etc/app/a.env'], {}, opts).dbPath, resolve('/etc/app/data/w.sqlite'));
+  assert.equal(loadConfig([], { WHATSAPP_WEB_DB: 'w.sqlite' }, opts).dbPath, resolve('/work/w.sqlite'));
   assert.equal(loadConfig([], {}, opts).dbPath, resolve('/work', '.whatsapp-for-agents/web.sqlite'));
 });
 

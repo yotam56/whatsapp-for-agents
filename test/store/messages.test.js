@@ -152,7 +152,8 @@ test('openDb creates a 0600 file, sets schema_version and WAL', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wfa-'));
   const path = join(dir, 'sub', 'web.sqlite');
   const db = openDb(path);
-  assert.equal(statSync(path).mode & 0o777, 0o600);
+  // Windows has no POSIX permission bits, so the 0600 check runs on macOS and Linux only.
+  if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
   assert.equal(getMeta(db, 'schema_version'), '3');
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
   db.close();

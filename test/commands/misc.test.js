@@ -22,7 +22,8 @@ test('init writes the 5-variable template with mode 0600 and never overwrites', 
   const path = join(dir(), 'env.web');
   const a = await init({ args: [path] });
   assert.deepEqual(a.output, { created: true, path });
-  assert.equal(statSync(path).mode & 0o777, 0o600);
+  // Windows has no POSIX permission bits, so the 0600 check runs on macOS and Linux only.
+  if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
   const text = readFileSync(path, 'utf8');
   for (const name of ['WHATSAPP_WEB_WEBHOOK_URL', 'WHATSAPP_WEB_WEBHOOK_KEY', 'WHATSAPP_WEB_PORT',
     'WHATSAPP_WEB_CHROME_CMD', 'WHATSAPP_WEB_DB']) assert.ok(text.includes(name), name);
