@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const site = 'https://web.whatsapp.com';
 export class ChatVerificationError extends Error {}
 
-export function readActiveStore(readMessages = true, readUnread = false) {
+export function readActiveStore(readMessages = true, readUnread = false, lidHint = null) {
   const jid = value => {
     const id = typeof value === 'string' ? value : value?._serialized || value?.$1;
     return /^[a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us)$/i.test(id ?? '')
@@ -80,8 +80,28 @@ export function readActiveStore(readMessages = true, readUnread = false) {
     messages: [], conflict: chats.size > 1 };
   if (readUnread) return { ...result, unreadSource, unresolvedUnread,
     unread: [...unread].map(([id, count]) => ({ id, count })) };
-  if (chats.size !== 1) return result;
-  const [[chat, { active, source: activeSource }]] = chats;
+  const [[chat, { active, source: activeSource }] = [null, {}]] = chats;
+  const lid = lidHint ?? chat;
+  let contactAlias = null;
+  if (lid?.endsWith('@lid') && !result.conflict) {
+    try {
+      const contact = named?.Contact?.get?.(lid) ??
+        (chat === lid && active?.id ? named?.Contact?.get?.(active.id) : null);
+      const publicPn = jid(contact?.phoneNumber);
+      const internalPn = jid(contact?.__x_phoneNumber);
+      const isPn = value => /^[1-9]\d{5,14}@c\.us$/.test(value ?? '');
+      const pn = isPn(publicPn) ? publicPn : isPn(internalPn) ? internalPn : null;
+      const contactId = jid(contact?.id);
+      if (pn && (!contactId || contactId === lid || contactId === pn) &&
+        !(isPn(publicPn) && isPn(internalPn) && publicPn !== internalPn)) {
+        const field = pn === publicPn ? 'phoneNumber' : '__x_phoneNumber';
+        contactAlias = { lid, pn, source: `WAWebCollections.Contact.${field}` };
+      }
+    } catch {
+      // A lookup failure provides no owner identity evidence.
+    }
+  }
+  if (chats.size !== 1) return { ...result, contactAlias };
   let models = [];
   if (readMessages) {
     try {
@@ -108,7 +128,7 @@ export function readActiveStore(readMessages = true, readUnread = false) {
         ? new Date(model.t * 1000).toISOString() : null, mediaType,
       caption: mediaType && typeof model.caption === 'string' ? model.caption : null }];
   });
-  return { ...result, chat, activeSource, messages };
+  return { ...result, chat, activeSource, messages, contactAlias };
 }
 
 export function readPage(contactAction = null, options = {}, readStore = () => ({})) {
@@ -125,7 +145,9 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
       storeLoaderPaths: store.loaderPaths, storeActiveSource: store.activeSource, moduleRegistryPresent: store.moduleRegistryPresent,
       navigationConfirmed: false,
       identityEvidence: { activeStore: !!store.chat }, identitySource: store.chat ? 'active_store' : null,
-      messageSource: store.messages?.length ? 'active_store' : null, chat: store.chat, messages: store.messages ?? [] };
+      messageSource: store.messages?.length ? 'active_store' : null, chat: store.contactAlias?.pn ?? store.chat,
+      contactAlias: store.contactAlias, messages: (store.messages ?? []).map(message => store.contactAlias
+        ? { ...message, chat: store.contactAlias.pn, senderId: message.outgoing ? null : store.contactAlias.pn } : message) };
   }
   const header = main.querySelector('header');
   const idAttributes = ['data-id', 'data-message-id', 'data-msg-id'];
@@ -222,7 +244,8 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
   const bubbleChats = distinct(messages.map(message => message.chat).filter(Boolean));
   const idFormat = messages.length === 0 ? 'none' : messages.every(message => message.chat) ? 'prefixed'
     : messages.some(message => message.chat) ? 'mixed' : 'bare';
-  const store = readStore(!messages.length);
+  const renderedLids = distinct([...headerIds, ...bubbleChats].filter(id => id.endsWith('@lid')));
+  const store = readStore(!messages.length, false, renderedLids.length === 1 ? renderedLids[0] : null);
   const selectedNavigation = !!navigation && !!selectedRow &&
     selectedRow.closest('[role="row"], [data-testid="cell-frame-container"]') === navigation.row;
   const viewChanged = !!navigation &&
@@ -249,26 +272,28 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
   const sessionChat = anchorStillPresent ? remembered.chat : null;
   structure.lastVerifiedSource = anchorStillPresent ? remembered.identitySource ?? null : null;
   const structured = groups[0] ?? directPhones[0] ?? headerIds[0];
-  const chat = structured ?? bubbleChats[0] ?? store.chat ?? (options.fresh ? null : sessionChat);
-  const conflicting = bubbleChats.some(id => id !== chat && !(id.endsWith('@lid') && chat?.endsWith('@c.us'))) ||
-    headerIds.some(id => id !== chat && !(id.endsWith('@lid') && chat?.endsWith('@c.us'))) ||
-    (store.chat && store.chat !== chat && !(store.chat.endsWith('@lid') && chat?.endsWith('@c.us')));
+  const lids = distinct([...renderedLids, ...[store.chat].filter(id => id?.endsWith('@lid'))]);
+  if (lids.length > 1 || (lids.length && (groupDrawer || groups.length))) return structure;
+  const [lid] = lids;
+  const alias = store.contactAlias?.lid === lid ? store.contactAlias : null;
+  const chat = alias?.pn ?? lid ?? structured ?? bubbleChats[0] ?? store.chat ?? (options.fresh ? null : sessionChat);
+  const conflicting = [...directPhones, ...headerIds, ...bubbleChats, store.chat].filter(Boolean).some(id =>
+    id !== chat && id !== lid && !(!alias && lid && id.endsWith('@c.us')));
   if (!chat || conflicting || store.conflict) return structure;
-  const identitySource = structured
-    ? evidence(header).map(normalize).includes(chat) || phones(header).includes(chat) ? 'header' : 'contact_info'
+  const identitySource = structured && (structured === chat || structured === lid)
+    ? evidence(header).map(normalize).includes(structured) || phones(header).includes(structured) ? 'header' : 'contact_info'
     : bubbleChats[0] ? 'renderer_id' : store.chat ? 'active_store' : 'verified_view';
-  const fromStore = !messages.length && (store.chat === chat ||
-    (structured === chat && store.chat?.endsWith('@lid') && chat.endsWith('@c.us'))) && store.messages.length > 0;
+  const fromStore = !messages.length && (store.chat === chat || store.chat === lid) && store.messages?.length > 0;
   const marker = options.token ?? (anchorStillPresent && remembered.chat === chat ? remembered.token : null);
   const viewAnchor = messages.at(-1)?.node ?? (fromStore ? header : null);
   if (options.token && header && viewAnchor && !options.readOnly) {
     window.__waBridgeVerifiedChat = {
       chat, header, main, selectedRow, anchor: viewAnchor, headerText: header.innerText, token: options.token,
-      anchorId: nodeId(viewAnchor), identitySource, storeChat: fromStore || identitySource === 'active_store' ? store.chat : null,
+      anchorId: nodeId(viewAnchor), identitySource, storeChat: store.chat ?? null,
     };
   }
   return {
-    ...structure, chat, token: marker, identitySource,
+    ...structure, chat, token: marker, identitySource, contactAlias: alias,
     messageSource: fromStore ? 'active_store' : messages.length ? 'renderer' : null,
     messages: fromStore ? store.messages.map(message => ({
       ...message, chat, senderId: !message.outgoing && !chat.endsWith('@g.us') ? chat : message.senderId,
@@ -457,8 +482,9 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
     if (!main) return null;
     const header = main.querySelector('header');
     const headerChat = header?.getAttribute('data-chat-id') || header?.getAttribute('data-jid');
+    const alias = ${JSON.stringify(before.contactAlias ?? null)};
     if (headerChat && headerChat.replace(/@s\\.whatsapp\\.net$/i, '@c.us') !== ${JSON.stringify(incoming.chat)} &&
-      !(headerChat.endsWith('@lid') && ${JSON.stringify(incoming.chat.endsWith('@c.us'))})) return null;
+      headerChat !== alias?.lid) return null;
     const token = ${JSON.stringify(before.token ?? null)};
     const nodeId = node => node?.getAttribute('data-id') || node?.getAttribute('data-message-id') ||
       node?.getAttribute('data-msg-id') || node?.getAttribute('id');
@@ -474,8 +500,8 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
     const message = Array.from(main.querySelectorAll('[data-id], [data-message-id], [data-msg-id], .message-in[id]')).find(node =>
       nodeId(node) === ${expected} && (node.closest('.message-in') || node.querySelector('.message-in')));
     const storeChat = window.__waBridgeVerifiedChat?.storeChat;
-    const store = storeChat && (${readActiveStore.toString()})();
-    if (storeChat && store.chat !== storeChat) return null;
+    const store = (storeChat || alias) && (${readActiveStore.toString()})(!!storeChat, false, alias?.lid);
+    if ((storeChat && store.chat !== storeChat) || (alias && store.contactAlias?.pn !== alias.pn)) return null;
     const storeMessage = store && store.chat === storeChat && store.messages.some(message => message.id === ${expected} && !message.outgoing);
     const composer = main.querySelector('footer [contenteditable="true"][role="textbox"]');
     if ((!message && !storeMessage) || !composer) return null;
@@ -489,9 +515,12 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
   `));
   if (inserted === null) throw new ChatVerificationError('Chat verification expired before typing.');
   if (!inserted) throw new Error('The correct chat and an empty composer are required.');
-  if (before.idFormat === 'bare' || before.idFormat === 'mixed' || before.messageSource === 'active_store') {
+  if (before.contactAlias || before.idFormat === 'bare' || before.idFormat === 'mixed' || before.messageSource === 'active_store') {
+    const lid = before.contactAlias?.lid;
     before = await page.snapshot({ fresh: true });
-    if (before?.chat !== incoming.chat || !before.token) throw new ChatVerificationError('Chat identity changed before sending.');
+    if (before?.chat !== incoming.chat || !before.token || (lid && before.contactAlias?.lid !== lid)) {
+      throw new ChatVerificationError('Chat identity changed before sending.');
+    }
   }
   markSending();
   const clicked = await page.evaluate(inspect(`

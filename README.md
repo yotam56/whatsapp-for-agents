@@ -57,6 +57,8 @@ Leave a test message unread and run `whatsapp-for-agents --env-file .env.web web
 
 The sidebar scan continues when the open chat is unverifiable. Candidates lacking identity or stable message IDs remain pending in SQLite. After six failed attempts, they pause until the sidebar shows new activity. They produce no message webhook and cannot receive a reply until verified. `web-status` in all-chats mode shows pending and paused candidates, coverage faults, heartbeat, reply settings, latest event per chat, and timings. Filter the Grok Bot reply routine to `whatsapp.message.received` so rate-limited `whatsapp.fault` events use no model tokens.
 
+For a direct chat identified by `@lid`, the watcher uses the linked WhatsApp contact’s phone ID when available. Owner trust uses that phone ID, and ignore and no-reply rules match either linked ID. SQLite joins the chat’s earlier LID history to the phone ID so the identity change does not replay messages. An unresolved LID cannot grant owner trust. `web-doctor` and `web-status` report the link and the contact field that supplied it with both IDs masked.
+
 | Setting | Effect |
 | --- | --- |
 | `WHATSAPP_WEB_SCOPE` | `listed` is the existing default. `all` uses one tab. |

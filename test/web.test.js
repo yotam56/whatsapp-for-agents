@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { readActiveStore, readPage, sendReply } from '../src/web-browser.js';
 import { claimDelivery, openWebInbox, recordSnapshot, webStatus } from '../src/web.js';
+import { chatAccess, mayReply, webConfig } from '../src/web-scope.js';
 
 const chat = 'fixture@c.us';
 const msg = (id, outgoing = false, text = 'fixture') => ({ chat, id, outgoing, text });
@@ -111,6 +112,77 @@ test('named collections identify the active chat and list unread chats without o
   assert.equal(unavailable.loaderPaths['require.WAWebCollections'], 'failed');
   assert.equal(unavailable.chat, null);
   assert.doesNotMatch(JSON.stringify(unavailable), /private page error/);
+});
+
+test('a LID contact resolves owner trust, stranger policy, or an untrusted unresolved chat', () => {
+  const lid = 'fixture-owner@lid';
+  const owner = '15550000111@c.us';
+  const stranger = '15550000222@c.us';
+  const active = { id: { $1: lid }, active: true, msgs: { models: [
+    { id: { id: 'fixture-incoming', remote: lid, fromMe: false }, type: 'chat', body: 'fixture' },
+  ] } };
+  const contacts = new Map();
+  const window = { require: () => ({
+    Chat: { getModelsArray: () => [active] }, Contact: contacts,
+  }) };
+  const header = { getAttribute: () => null, querySelectorAll: () => [] };
+  const main = { querySelector: selector => selector === 'header' ? header : null, querySelectorAll: () => [] };
+  const document = { querySelector: selector => selector === '#main' ? main : null, querySelectorAll: () => [] };
+  const inspect = () => runInNewContext(`(${readPage.toString()})(null, { fresh: true }, ${readActiveStore.toString()})`, {
+    window, document, URLSearchParams, location: { origin: 'https://web.whatsapp.com' },
+  });
+  const env = { WHATSAPP_WEB_SCOPE: 'all', WHATSAPP_WEB_OWNERS: owner.split('@')[0] };
+  const config = webConfig(env);
+
+  contacts.set(lid, { id: active.id, phoneNumber: { $1: owner } });
+  const foundOwner = inspect();
+  assert.equal(foundOwner.chat, owner);
+  assert.equal(foundOwner.contactAlias.source, 'WAWebCollections.Contact.phoneNumber');
+  assert.equal(foundOwner.messages[0].senderId, owner);
+  assert.equal(chatAccess(config, foundOwner.chat).trusted, true);
+  assert.equal(mayReply(config, foundOwner.chat, false), true);
+  for (const key of ['WHATSAPP_WEB_IGNORE', 'WHATSAPP_WEB_NO_REPLY']) {
+    assert.equal(mayReply(webConfig({ ...env, [key]: lid }), owner, true, [lid]), false);
+  }
+
+  contacts.set(lid, { id: active.id, __x_phoneNumber: { _serialized: stranger } });
+  const foundStranger = inspect();
+  assert.equal(foundStranger.chat, stranger);
+  assert.equal(foundStranger.contactAlias.source, 'WAWebCollections.Contact.__x_phoneNumber');
+  assert.equal(mayReply(config, foundStranger.chat, false), false);
+
+  contacts.delete(lid);
+  assert.equal(inspect().chat, lid);
+  assert.equal(mayReply(config, inspect().chat, false), false);
+  contacts.set(lid, { phoneNumber: owner, __x_phoneNumber: stranger });
+  assert.equal(inspect().chat, lid, 'conflicting phone fields confer no trust');
+  contacts.set(lid, { id: 'different@lid', phoneNumber: owner });
+  assert.equal(inspect().chat, lid, 'a different contact cannot confer trust');
+});
+
+test('linking a previously queued LID rewrites its seen keys without another wake', () => {
+  const db = openWebInbox(':memory:');
+  try {
+    const lid = 'fixture-legacy@lid';
+    const pn = '15550000111@c.us';
+    const snapshotFor = (chat, ...ids) => ({ chat, messages: ids.map(id => ({ ...msg(id), chat })) });
+    recordSnapshot(db, snapshotFor(lid, 'history'));
+    recordSnapshot(db, snapshotFor(lid, 'history', `false_${lid}_incoming`));
+    const [event] = webStatus(db);
+    const mapped = { ...snapshotFor(pn, 'history', 'incoming'),
+      contactAlias: { lid, pn, source: 'WAWebCollections.Contact.phoneNumber' } };
+    recordSnapshot(db, mapped);
+    assert.equal(webStatus(db).length, 1);
+    assert.equal(webStatus(db)[0].id, event.id);
+    assert.equal(webStatus(db)[0].contactAliases[0].pn, '***0111@c.us');
+    assert.equal(db.prepare('SELECT chat FROM web_events').get().chat, pn);
+    assert.equal(recordSnapshot(db, snapshotFor(lid, 'incoming', 'new')), false, 'stored mapping does not replace live proof');
+    recordSnapshot(db, { ...mapped, messages: [...mapped.messages, { ...msg('new'), chat: pn }] });
+    assert.equal(webStatus(db).length, 2);
+    assert.equal(db.prepare('SELECT count(DISTINCT chat) AS total FROM web_events').get().total, 1);
+  } finally {
+    db.close();
+  }
 });
 
 test('existing inbox keeps reply state and reports timing only for measured events', (t) => {
