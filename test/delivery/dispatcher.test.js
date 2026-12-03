@@ -4,6 +4,7 @@ import { openDb, setMeta } from '../../src/store/db.js';
 import { recordMessage } from '../../src/store/messages.js';
 import { activeFaults } from '../../src/store/faults.js';
 import { createDispatcher } from '../../src/delivery/dispatcher.js';
+import { run as status } from '../../src/commands/status.js';
 import { fakeClock } from '../helpers/clock.js';
 
 const BASE = Date.parse('2026-12-03T10:00:00.000Z');
@@ -216,4 +217,60 @@ test('a throwing claimDue does not crash the process and the next tick recovers'
     t.dispatcher.tick(); await t.dispatcher.idle();
     assert.ok([a, b, c].every(id => t.row(id).state === 'delivered'));
   } finally { process.off('unhandledRejection', onRejection); }
+});
+
+// ---- Final review ----
+
+const failingFaults = db => activeFaults(db).filter(f => f.code === 'webhook_failing');
+
+test('a wrong key (401) parks events, raises webhook_failing after 5 min, makes status exit 1; a 2xx clears it', async () => {
+  let code = 401;
+  const t = setup(async () => ({ status: code }));
+  const first = t.add();
+  t.dispatcher.kick();
+  await t.dispatcher.idle();
+  assert.equal(t.row(first).state, 'parked');
+  t.clock.advance(4 * 60_000); t.dispatcher.tick();
+  assert.equal(failingFaults(t.db).length, 0, 'not before 5 min');
+  t.add(); t.dispatcher.kick(); await t.dispatcher.idle(); // a second park
+  t.clock.advance(61_000); t.dispatcher.tick();
+  const [fault] = failingFaults(t.db);
+  assert.ok(fault, 'webhook_failing is raised for parked deliveries');
+  assert.deepEqual(JSON.parse(fault.detail), { since: BASE + 5000, last_status: 401, parked: 2 });
+  setMeta(t.db, 'heartbeat_at', t.clock.now());
+  const report = await status({ args: [], db: t.db, now: () => t.clock.now() });
+  assert.equal(report.exitCode, 1);
+  assert.ok(report.output.faults.some(f => f.code === 'webhook_failing'));
+  code = 200;
+  t.add(); t.dispatcher.kick(); await t.dispatcher.idle();
+  assert.equal(failingFaults(t.db).length, 0, 'the next 2xx clears it');
+  t.clock.advance(60_000); t.dispatcher.tick();
+  assert.equal(failingFaults(t.db).length, 0, 'the older parks no longer count');
+  assert.equal(t.row(first).state, 'parked', 'parked events stay parked for retry');
+});
+
+test('events imported from 0.2 as parked never raise webhook_failing', async () => {
+  const t = setup(async () => ({ status: 200 }));
+  const id = t.add();
+  t.db.prepare(`UPDATE events SET state = 'parked', failing_since = NULL,
+    last_error = 'imported from 0.2 undelivered' WHERE id = ?`).run(id);
+  t.clock.advance(60 * 60_000); t.dispatcher.tick();
+  assert.equal(failingFaults(t.db).length, 0);
+});
+
+test('webhook_failing raise and clear are each logged once as a JSON entry without key or text', async () => {
+  let code = 503;
+  const t = setup(async () => ({ status: code }));
+  t.add();
+  t.dispatcher.kick(); await t.dispatcher.idle();
+  t.clock.advance(5 * 60_000 + 1000); t.dispatcher.tick(); await t.dispatcher.idle();
+  t.clock.advance(1000); t.dispatcher.tick(); await t.dispatcher.idle();
+  const entries = () => t.logs.filter(l => typeof l === 'object' && l.code === 'webhook_failing');
+  assert.deepEqual(entries().map(e => [e.level, e.event, e.key]), [['warn', 'fault', '']]);
+  code = 200;
+  t.clock.advance(5 * 60_000); t.dispatcher.tick(); await t.dispatcher.idle();
+  assert.deepEqual(entries().map(e => e.event), ['fault', 'recovered']);
+  const all = JSON.stringify(t.logs);
+  assert.equal(all.includes('secret-key'), false);
+  assert.equal(all.includes('private text'), false);
 });

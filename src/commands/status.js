@@ -1,6 +1,7 @@
 // status: health, faults, outbox and recent events (spec 6.6). Exit 1 when any fault is active
 // or the watcher is not alive. Parked events are reported prominently but do not change the exit
-// code by themselves: spec 6.6 makes only faults and a dead watcher unhealthy.
+// code by themselves: spec 6.6 makes only faults and a dead watcher unhealthy. (The watcher raises
+// webhook_failing 5 min after a delivery is parked by a 3xx/4xx, so a wrong key does turn it red.)
 import { HEARTBEAT_ALIVE_MS } from '../constants.js';
 import { getMeta } from '../store/db.js';
 import { latencyStats, outboxCounts, recentEvents, undelivered } from '../store/events.js';

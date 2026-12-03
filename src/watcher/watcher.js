@@ -132,7 +132,7 @@ export async function runWatcher({
   const accountOf = () => account ?? { id: null, phone: null };
   const dispatcher = createDispatcher({
     db, config, account: accountOf, clock, fetch,
-    log: message => safeLog({ level: 'info', event: 'delivery', message }),
+    log: entry => safeLog(typeof entry === 'string' ? { level: 'info', event: 'delivery', message: entry } : entry),
   });
   const ctx = { db, dispatcher, clock, log: safeLog, config, account: accountOf, fetch, sleep,
     stopping: () => stopping, ready: () => ready };

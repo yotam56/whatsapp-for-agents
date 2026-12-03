@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { PARALLEL_DELIVERIES, WEBHOOK_FAILING_AFTER_MS } from '../constants.js';
-import { buildEvent, claimDue, markDelivered, markDispatched, markFailed, oldestFailingSince } from '../store/events.js';
+import {
+  buildEvent, claimDue, failingDetail, forgiveParked, markDelivered, markDispatched, markFailed, oldestFailingSince,
+} from '../store/events.js';
 import { clearFault, raiseFault } from '../store/faults.js';
 import { backoffMs, postWebhook } from './webhook.js';
 
@@ -11,6 +13,8 @@ function packageVersion() {
   catch { return 'unknown'; }
 }
 
+// log receives a string for delivery progress, or an object (one JSON log entry) for the
+// webhook_failing fault and its recovery. Neither ever carries the key or message text.
 export function createDispatcher({ db, config, account, clock, fetch, log = () => {}, random = Math.random }) {
   const version = config.version ?? packageVersion();
   const inFlight = new Set();
@@ -24,14 +28,23 @@ export function createDispatcher({ db, config, account, clock, fetch, log = () =
     }
   }
 
-  // The single place that raises or clears webhook_failing, driven by oldestFailingSince.
-  // Raising is idempotent (the same active row is kept), so a success never causes clear/re-raise churn.
+  // The single place that raises or clears webhook_failing, driven by oldestFailingSince (retrying
+  // events and events parked by a 3xx/4xx). Raising is idempotent (the same active row is kept), so
+  // a success never causes clear/re-raise churn. A 2xx first stops earlier parks counting.
   function syncFault({ afterSuccess = false } = {}) {
     const now = clock.now();
+    if (afterSuccess) forgiveParked(db);
     const since = oldestFailingSince(db);
     const overdue = since !== null && since !== undefined && since <= now - WEBHOOK_FAILING_AFTER_MS;
-    if (overdue) raiseFault(db, FAULT, '', { since }, now);
-    else if (afterSuccess) clearFault(db, FAULT, '', now);
+    if (overdue) {
+      const detail = { since, ...failingDetail(db) };
+      if (raiseFault(db, FAULT, '', detail, now).isNew) {
+        safe('log', () => log({ level: 'warn', event: 'fault', code: FAULT, key: '', since: new Date(since).toISOString(),
+          last_status: detail.last_status, parked: detail.parked }));
+      }
+    } else if (afterSuccess && clearFault(db, FAULT, '', now)) {
+      safe('log', () => log({ level: 'info', event: 'recovered', code: FAULT, key: '' }));
+    }
   }
 
   async function deliver(row) {

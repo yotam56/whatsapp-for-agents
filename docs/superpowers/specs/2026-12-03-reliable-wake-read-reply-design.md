@@ -344,7 +344,11 @@ Consequences:
     it succeeds. Retries survive restarts, because the outbox is in SQLite.
   - Other 4xx responses are not retried automatically: the event is `parked`, visible in `status`,
     and re-sent with `retry`.
-  - Delivery failing for more than 5 min raises the `webhook_failing` fault.
+  - Delivery failing for more than 5 min raises the `webhook_failing` fault. An event parked by a
+    3xx/4xx response counts as failing from the moment it is parked, so a wrong key or URL raises
+    `webhook_failing` 5 min after the oldest such park (detail: `since`, the last HTTP status and
+    the parked count). The next 2xx clears it; earlier parks then stop counting but stay parked for
+    `retry`. Events imported from 0.2 as parked never count. Raising and clearing are logged.
 - **Undelivered events stay readable** through `read`.
 - **`retry EVENT_ID`** re-queues one parked event. **`retry --parked`** re-queues all of them.
 

@@ -66,5 +66,25 @@ export function latencyStats(db, sinceMs) {
   return { p50: at(0.5), p95: at(0.95), p99: at(0.99), count: values.length };
 }
 
+// Deliveries that count as failing for webhook_failing: events being retried, and events parked by
+// a 3xx/4xx response (a wrong key or URL parks everything). Parked events imported from 0.2,
+// re-queued by retry, or parked before a later 2xx have failing_since NULL and do not count.
+const FAILING = "failing_since IS NOT NULL AND (state = 'parked' OR (state = 'pending' AND attempts > 0))";
+
 export const oldestFailingSince = db =>
-  db.prepare("SELECT min(failing_since) AS t FROM events WHERE state = 'pending' AND attempts > 0").get().t;
+  db.prepare(`SELECT min(failing_since) AS t FROM events WHERE ${FAILING}`).get().t;
+
+// Detail for webhook_failing: the latest failing delivery's HTTP status (null for a network error
+// or timeout) and how many parked events count as failing.
+export function failingDetail(db) {
+  const last = db.prepare(`SELECT last_error FROM events WHERE ${FAILING}
+    ORDER BY failing_since DESC, rowid DESC LIMIT 1`).get()?.last_error ?? '';
+  const status = /^HTTP (\d{3})$/.exec(last);
+  const parked = db.prepare(`SELECT count(*) AS n FROM events WHERE ${FAILING} AND state = 'parked'`).get().n;
+  return { last_status: status ? Number(status[1]) : null, parked: Number(parked) };
+}
+
+// After a 2xx: earlier parks stop counting as failing (they stay parked, for `retry`).
+export function forgiveParked(db) {
+  db.prepare("UPDATE events SET failing_since = NULL WHERE state = 'parked' AND failing_since IS NOT NULL").run();
+}

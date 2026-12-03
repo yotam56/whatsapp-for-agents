@@ -19,8 +19,10 @@ export function raiseFault(db, code, key = '', detail = null, now) {
   });
 }
 
+// Returns true when an active fault was cleared.
 export function clearFault(db, code, key = '', now) {
-  db.prepare('UPDATE faults SET cleared_at = ? WHERE code = ? AND key = ? AND cleared_at IS NULL').run(now, code, key);
+  return Number(db.prepare('UPDATE faults SET cleared_at = ? WHERE code = ? AND key = ? AND cleared_at IS NULL')
+    .run(now, code, key).changes) > 0;
 }
 
 export function resolveFault(db, id, now) {

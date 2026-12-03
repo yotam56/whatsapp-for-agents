@@ -388,3 +388,17 @@ test('a 60 s network outage starts no catch-up and leaves no coverage_gap after 
   assert.ok(Number(getMeta(w.db, 'last_reconcile_at')) > recovered, 'the owed catch-up completed once connected');
   await w.stop();
 });
+
+test('a parked delivery raises webhook_failing after 5 min and the watcher logs it as a fault entry', async () => {
+  const clock = fakeClock(BASE);
+  const engine = new FakeEngine({ clock });
+  const logs = [];
+  const w = start({ clock, engine, logs, fetch: recordingFetch({ status: 401 }) });
+  await settle();
+  engine.emit(message({ id: 'LIVE', ts: clock.now() }));
+  await w.scheduler.advance(5 * MIN + 2000);
+  assert.ok(activeFaults(w.db).some(f => f.code === 'webhook_failing'));
+  assert.ok(logs.some(l => l.event === 'fault' && l.code === 'webhook_failing' && l.last_status === 401));
+  assert.equal(JSON.stringify(logs).includes(CONFIG.webhookKey), false);
+  await w.stop();
+});
