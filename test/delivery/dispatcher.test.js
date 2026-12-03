@@ -146,3 +146,74 @@ test('a fetch that throws is retryable and does not break the dispatcher', async
   assert.equal(t.row(id).state, 'pending');
   assert.equal(t.row(id).last_error, 'ECONNRESET');
 });
+
+// ---- Fix round 1 ----
+
+test('webhook_failing does not flap while a poison event keeps failing and others succeed', async () => {
+  let poison;
+  const t = setup(async (u, init) => ({ status: JSON.parse(init.body).event.id === poison ? 500 : 200 }));
+  poison = t.add();
+  t.dispatcher.kick();
+  await t.dispatcher.idle();
+  t.clock.advance(5 * 60_000 + 1000); t.dispatcher.tick(); await t.dispatcher.idle();
+  const before = activeFaults(t.db).filter(f => f.code === 'webhook_failing');
+  assert.equal(before.length, 1);
+  for (let i = 0; i < 3; i++) {
+    t.add();
+    t.dispatcher.kick(); await t.dispatcher.idle();
+    t.clock.advance(1000); t.dispatcher.tick(); await t.dispatcher.idle();
+    const now = activeFaults(t.db).filter(f => f.code === 'webhook_failing');
+    assert.equal(now.length, 1);
+    assert.equal(now[0].id, before[0].id);
+  }
+  const total = t.db.prepare("SELECT count(*) AS n FROM faults WHERE code = 'webhook_failing'").get().n;
+  assert.equal(total, 1);
+});
+
+test('bookkeeping that throws after a 2xx leaves the event delivered and posted once', async () => {
+  let posts = 0;
+  const t = setup(async () => { posts++; return { status: 200 }; });
+  const id = t.add();
+  const dispatcher = createDispatcher({ db: t.db, config, account, clock: t.clock,
+    fetch: async () => { posts++; return { status: 200 }; }, log: m => { if (m.startsWith('delivered')) throw new Error('log broke'); } });
+  posts = 0;
+  dispatcher.kick();
+  await dispatcher.idle();
+  assert.equal(t.row(id).state, 'delivered');
+  t.clock.advance(10 * 60_000); dispatcher.tick(); await dispatcher.idle();
+  assert.equal(posts, 1);
+});
+
+test('a throwing claimDue does not crash the process and the next tick recovers', async () => {
+  const rejections = [];
+  const onRejection = e => rejections.push(e);
+  process.on('unhandledRejection', onRejection);
+  try {
+    const t = setup(async () => ({ status: 200 }));
+    const a = t.add(), b = t.add();
+    const orig = t.db.prepare.bind(t.db);
+    let failNext = 1;
+    t.db.prepare = sql => {
+      if (sql.includes("state = 'pending' AND next_attempt_at") && failNext > 0) { failNext--; throw new Error('SQLITE_BUSY'); }
+      return orig(sql);
+    };
+    assert.doesNotThrow(() => t.dispatcher.kick());
+    assert.doesNotThrow(() => t.dispatcher.tick());
+    await t.dispatcher.idle();
+    assert.equal(t.row(a).state, 'delivered');
+    // failure inside the finally-triggered relaunch
+    const c = t.add();
+    failNext = 0;
+    let calls = 0;
+    t.db.prepare = sql => {
+      if (sql.includes("state = 'pending' AND next_attempt_at") && ++calls === 2) throw new Error('SQLITE_BUSY');
+      return orig(sql);
+    };
+    t.dispatcher.kick();
+    await t.dispatcher.idle();
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(rejections, []);
+    t.dispatcher.tick(); await t.dispatcher.idle();
+    assert.ok([a, b, c].every(id => t.row(id).state === 'delivered'));
+  } finally { process.off('unhandledRejection', onRejection); }
+});

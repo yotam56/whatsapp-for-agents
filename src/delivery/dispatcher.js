@@ -16,37 +16,54 @@ export function createDispatcher({ db, config, account, clock, fetch = globalThi
   const inFlight = new Set();
   const running = new Set();
 
+  // Never throws: used for bookkeeping that must not undo a delivery.
+  function safe(label, fn) {
+    try { return fn(); } catch (error) {
+      try { log(`${label} failed: ${error?.message || error}`); } catch { /* logging must not throw */ }
+      return undefined;
+    }
+  }
+
+  // The single place that raises or clears webhook_failing, driven by oldestFailingSince.
+  // Raising is idempotent (the same active row is kept), so a success never causes clear/re-raise churn.
+  function syncFault({ afterSuccess = false } = {}) {
+    const now = clock.now();
+    const since = oldestFailingSince(db);
+    const overdue = since !== null && since !== undefined && since <= now - WEBHOOK_FAILING_AFTER_MS;
+    if (overdue) raiseFault(db, FAULT, '', { since }, now);
+    else if (afterSuccess) clearFault(db, FAULT, '', now);
+  }
+
   async function deliver(row) {
     const now = () => clock.now();
     const attempt = row.attempts + 1;
+    let result;
     try {
       const event = buildEvent(db, row);
       markDispatched(db, row.id, now());
       const envelope = { object: 'whatsapp_web', type: 'message', engine: 'whatsapp_web', account: account(), event };
-      const result = await postWebhook({ url: config.webhookUrl, key: config.webhookKey, version }, envelope,
+      result = await postWebhook({ url: config.webhookUrl, key: config.webhookKey, version }, envelope,
         { eventId: row.id, attempt, fetch });
-      if (result.ok) {
-        markDelivered(db, row.id, now());
-        clearFault(db, FAULT, '', now());
-        log(`delivered ${row.id} (attempt ${attempt})`);
-      } else {
-        markFailed(db, row.id, now(), {
-          retryable: result.retryable, error: result.error, nextAttemptAt: now() + backoffMs(attempt, random),
-        });
-        log(`${result.retryable ? 'will retry' : 'parked'} ${row.id}: ${result.error}`);
-      }
     } catch (error) {
-      log(`delivery error for ${row.id}: ${error?.message || error}`);
-      try {
-        markFailed(db, row.id, now(), {
-          retryable: true, error: String(error?.message || error), nextAttemptAt: now() + backoffMs(attempt, random),
-        });
-      } catch (inner) { log(`could not record failure for ${row.id}: ${inner?.message || inner}`); }
+      result = { ok: false, retryable: true, error: String(error?.message || error) };
+    }
+    // Record the outcome. A failure here must never turn a delivered event back into a pending one.
+    safe(`recording outcome for ${row.id}`, () => {
+      if (result.ok) markDelivered(db, row.id, now());
+      else markFailed(db, row.id, now(), {
+        retryable: result.retryable, error: result.error, nextAttemptAt: now() + backoffMs(attempt, random),
+      });
+    });
+    if (result.ok) {
+      safe('fault check', () => syncFault({ afterSuccess: true }));
+      safe('log', () => log(`delivered ${row.id} (attempt ${attempt})`));
+    } else {
+      safe('log', () => log(`${result.retryable ? 'will retry' : 'parked'} ${row.id}: ${result.error}`));
     }
   }
 
   // Starts as many due events as there are free slots. Synchronous up to the fetch call.
-  function launch() {
+  function launchNow() {
     const free = PARALLEL_DELIVERIES - inFlight.size;
     if (free <= 0) return;
     for (const row of claimDue(db, clock.now(), free, inFlight)) {
@@ -60,15 +77,14 @@ export function createDispatcher({ db, config, account, clock, fetch = globalThi
     }
   }
 
+  // Transient database errors are logged; the next tick tries again.
+  function launch() { safe('dispatch', launchNow); }
+
   function kick() { launch(); }
 
   function tick() {
     launch();
-    const now = clock.now();
-    const since = oldestFailingSince(db);
-    if (since !== null && since !== undefined && since <= now - WEBHOOK_FAILING_AFTER_MS) {
-      raiseFault(db, FAULT, '', { since }, now);
-    }
+    safe('fault check', () => syncFault());
   }
 
   async function idle() {
