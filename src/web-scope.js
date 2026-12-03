@@ -40,6 +40,12 @@ export function verifiedGroupSource(source) {
   return ['renderer_id', 'header', 'active_store'].includes(source);
 }
 
+export function mayProactiveSend(config, chat, token, aliases = []) {
+  if (config.replyPolicy === 'none' || [chat, ...aliases].some(id => config.ignore.has(id) || config.noReply.has(id))) return false;
+  return chatAccess(config, chat).trusted ||
+    (chat.endsWith('@g.us') && config.replyAllow.has(chat) && typeof token === 'string' && validApproval(config, token));
+}
+
 export function validApproval(config, token) {
   return !!config.approvalHash && timingSafeEqual(
     Buffer.from(config.approvalHash, 'hex'), createHash('sha256').update(token).digest(),
@@ -51,6 +57,10 @@ export function installScope(db) {
     CREATE TABLE IF NOT EXISTS web_context (
       event_id TEXT PRIMARY KEY, messages TEXT NOT NULL, batch_until INTEGER NOT NULL, approved_at INTEGER
     );
+    CREATE TABLE IF NOT EXISTS web_sends (
+      id TEXT PRIMARY KEY, chat TEXT NOT NULL, text_hash TEXT NOT NULL, state TEXT NOT NULL, started_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS web_sends_chat ON web_sends(chat, state);
     CREATE TABLE IF NOT EXISTS web_chat_rows (
       chat TEXT PRIMARY KEY, snapshot TEXT NOT NULL
     );

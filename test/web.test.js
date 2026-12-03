@@ -397,18 +397,13 @@ test('only commits a verified reply after marking the send as uncertain', async 
   let snapshots = 0;
   const page = {
     snapshot: async () => ++snapshots === 1 ? snapshot(msg('incoming')) : snapshot(msg('incoming'), msg('out', true, 'reply')),
-    call: async (method, params) => {
-      assert.equal(method, 'Input.insertText');
-      assert.deepEqual(params, { text: 'reply' });
-      calls.push('insert');
-    },
     evaluate: async (script) => {
-      calls.push(script.includes('button.click()') ? 'click' : script.includes('return ready();') ? 'ready' : 'focus');
+      calls.push(script.includes('if (!ready()) return false;') ? 'click' : script.includes('return ready();') ? 'ready' : 'insert');
       return true;
     },
   };
   assert.equal(await sendReply(page, msg('incoming'), 'reply', () => calls.push('mark')), 'sent');
-  assert.deepEqual(calls, ['focus', 'insert', 'ready', 'mark', 'click']);
+  assert.deepEqual(calls, ['insert', 'ready', 'mark', 'click']);
 });
 
 test('a composer that never exposes an enabled Send control is held before marking the send', async () => {
@@ -416,7 +411,7 @@ test('a composer that never exposes an enabled Send control is held before marki
     snapshot: async () => snapshot(msg('incoming')),
     call: async () => {},
     evaluate: async script => {
-      assert.doesNotMatch(script, /button\.click\(\)/);
+      assert.ok(!script.includes('if (!ready()) return false;'));
       return !script.includes('return ready();');
     },
   };
@@ -446,10 +441,10 @@ test('an aria-only Send control accepts normalized text after replacing the micr
       closest: () => true, isConnected: true };
     const main = { querySelector: () => null,
       querySelectorAll: selector => selector.startsWith('footer') ? [composer] : [bubble] };
-    const document = { querySelector: selector => selector === '#main' ? main : null };
+    const document = { querySelector: selector => selector === '#main' ? main : null,
+      execCommand: () => { composer.innerText = 'Line 1\r\nLine 2\u200b\n'; label = sendLabel; } };
     const page = {
       snapshot: async () => snapshot(msg('incoming'), ...(sent ? [msg('out', true, 'Line 1\nLine 2')] : [])),
-      call: async () => { composer.innerText = 'Line 1\r\nLine 2\u200b\n'; label = sendLabel; },
       evaluate: async script => runInNewContext(script, { document, window: {},
         location: { origin: 'https://web.whatsapp.com' } }),
     };
@@ -463,7 +458,7 @@ test('an expired reply claim prevents the send click', async () => {
     snapshot: async () => snapshot(msg('incoming')),
     call: async () => {},
     evaluate: async (script) => {
-      if (script.includes('button.click()')) calls.push('click');
+      if (script.includes('if (!ready()) return false;')) calls.push('click');
       if (script.includes('return ready();')) calls.push('ready');
       return true;
     },
@@ -481,7 +476,7 @@ test('a chat change after the click makes the send uncertain without clicking ag
     snapshot: async () => ++snapshots === 1 ? snapshot(msg('incoming')) : { chat: 'different@c.us' },
     call: async () => {},
     evaluate: async (script) => {
-      if (script.includes('button.click()')) clicks++;
+      if (script.includes('if (!ready()) return false;')) clicks++;
       return true;
     },
   };
@@ -496,9 +491,9 @@ test('a bare-message reply re-verifies identity before posting', async () => {
     snapshot: async () => ++snapshots === 1
       ? { ...snapshot(msg('3AFIXTURE')), token: 'fixture', idFormat: 'bare' }
       : { ...snapshot(msg('3AFIXTURE')), chat: 'unexpected@c.us', token: 'other', idFormat: 'bare' },
-    call: async () => calls.push('insert'),
     evaluate: async (script) => {
-      if (script.includes('button.click()')) calls.push('click');
+      if (script.includes('if (!ready()) return false;')) calls.push('click');
+      if (script.includes("document.execCommand('insertText'")) calls.push('insert');
       return true;
     },
   };
