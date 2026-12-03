@@ -1,15 +1,22 @@
 # Phase 1 design: reliable wake, read, reply
 
-Status: draft for owner approval · Date: 2026-12-03 · Target version: 0.3.0 (breaking)
+Status: **final, approved by the owner** · Date: 2026-12-03 · Target version: 0.3.0 (breaking)
 
-Revision 2 trims phase 1 to the minimal scope from the independent review
-(`2026-12-03-astra-review.md`), which the owner chose to follow in full. Everything cut is listed in
-§17 (phase 1.5) or §10 (removals).
+This is the single source of truth for 0.3. It merges three earlier documents:
+- the design itself;
+- an independent review, which the owner chose to follow in full (§14);
+- a comparison with the 0.2 code, now the implementation map (§19).
 
-Revision 3 borrows proven concepts from mature open-source WhatsApp bridges (GOWA, WAHA,
-whatsapp-web.js, whatsmeow; see §4a) without adopting their code, and adds a trust section (§3a).
-The owner chose to keep this project as their own small, auditable bridge rather than run
-third-party code that holds their WhatsApp session.
+**History**
+- **Revision 1:** the full design from the product brainstorm.
+- **Revision 2:** trimmed to the minimal phase 1 from the independent review. Everything cut is
+  listed in §17 (phase 1.5) or §10 (removals).
+- **Revision 3:** borrowed proven concepts from mature open-source WhatsApp bridges (GOWA, WAHA,
+  whatsapp-web.js, whatsmeow; §4a) without adopting their code, and added the trust rules (§3a).
+  The owner chose to keep this project as their own small, auditable bridge rather than run
+  third-party code that holds their WhatsApp session.
+- **Final:** merged into this one document, with the send path settled (§6.5) and in-flight PRs
+  resolved (§13).
 
 ## 1. Intent
 
@@ -353,8 +360,15 @@ carry `from.phone` and `from_me`.
 
 ### 6.5 Sending
 
-- **Path:** the builder chooses between WhatsApp Web's internal send action and the visible
-  composer. Requirements for either path:
+- **Path (settled):** the visible composer, which 0.2 already proved in production.
+  - The watcher opens the target chat through the store's own open-chat command (no page reload,
+    no sidebar clicking).
+  - It verifies the store's active chat id, types with `Input.insertText` and clicks Send.
+  - WhatsApp Web's internal send action may replace the composer later, once `doctor --probe` proves
+    it on a live account; the requirements below apply to either path.
+  - `--quote` uses the store's reply-to-message command on the same path. If the probe shows it is
+    unavailable, `--quote` fails with `quote_unsupported` and never sends without the quote.
+- **Requirements:**
   1. Resolve the target chat by id. Verify the store's chat object id equals the target immediately
      before the send call. For the composer path, verify the open chat id before typing and again
      right before clicking Send. Fail closed (`chat_mismatch`), sending nothing.
@@ -384,8 +398,9 @@ carry `from.phone` and `from_me`.
 - **Burst limit** (fixed, not configurable in phase 1): ≥ 1 s between sends to the same chat, and
   ≤ 20 sends per minute in total. Exceeding it returns `rate_limited` with `retry_after_ms`. There
   is no daily cap.
-- **Read state is left alone.** The bridge never marks chats read, and since it never opens chats,
-  it never does so by accident.
+- **Read state is left alone** while reading and watching. The bridge never opens a chat to read
+  it, so watching never marks anything read. The one exception: replying through the composer opens
+  that chat, which WhatsApp then shows as read. That is expected when you answer someone.
 
 ### 6.6 Faults, recovery and health
 
@@ -669,18 +684,26 @@ sampled hourly.
 The 0.2 critic review (`CRITIC_REVIEW.md`) and the Codex task list (`CODEX_TASK.md`) were written
 for 0.2's architecture. Codex has implemented them as four stacked PRs, all open on 2026-12-03:
 
-- **#13 `codex/critic-review-fixes`** (delivery recovery, outage reporting): protects current 0.2
-  users. Recommended to review and ship as 0.2.1. **0.3 starts from `main` with #13 merged.** Its
-  retry, fault and Chrome-relaunch code may be reused.
+**0.3 is built directly from `main`** as new modules, so none of these PRs is a prerequisite. All
+four are superseded once 0.3 merges, and can be closed then:
+- **#13 `codex/critic-review-fixes`** (delivery recovery, outage reporting): its ideas (attempt
+  backoff, fault and recovered events, Chrome relaunch, signal exit codes) are re-implemented in
+  0.3. The migration (§11) still accepts a database that ran with #13, in case it was deployed.
 - **#14 `codex/group-reply-allowlist`**, **#15 `codex/web-send`**, **#16 `codex/hardening-and-docs`**
-  are built inside the 0.2 policy layer and on the Cloud receiver, which this spec removes.
-  - Recommended: do not merge them into 0.2.
-  - The builder may port pieces that fit: the durable send record and verified send path (#15),
-    env-file precedence (#16). #14's group context belongs to phase 1.5.
+  are built inside the 0.2 policy layer and on the Cloud receiver, which this spec removes. Their
+  useful ideas are ported: the durable send record (#15) and env-file precedence (#16). #14's group
+  context belongs to phase 1.5.
 
-## 14. Decisions in this revision
+## 14. Decisions and review
 
-The owner chose to follow the independent review in full. Compared with revision 1:
+**The independent review** (GPT-6 Astra via the Codex CLI, read-only, 2026-12-03) found:
+- the core (store listener → durable inbox → webhook → read and reply) right;
+- phase 1 over-built around deployment options and secondary commands;
+- real holes in the reliability claims: ciphertext messages, reconciliation that could skip a
+  missed message, the own-send echo race, duplicates without crashes, and unenforced
+  single-watcher ownership and health.
+
+The owner chose to follow it in full. Compared with revision 1:
 - **Cut to phase 1.5:**
   - group wake;
   - reactions, typing, mark-read;
@@ -781,3 +804,41 @@ and auth boundary, as GOWA does. It is never a second process with its own Whats
 - Media download and upload. Edits and revokes as events. Delivered/read status webhooks for own sends.
 - Optional local HTTP or MCP front-end over the same commands.
 - Optional Baileys engine behind the same CLI.
+
+## 19. Implementation map (from the 0.2 code)
+
+**Reuse** (port the idea, and the code where it fits the new modules):
+- **Store access:** `readActiveStore` loads `require('WAWebCollections')` and reads `Chat`, `Msg`
+  and `Contact` with fallbacks (`src/web-browser.js:8-132`). This is the base of the engine.
+- **LID → phone resolution:** `Contact.phoneNumber` with conflict checks
+  (`src/web-browser.js:86-103`), and the alias table that merges LID history into the phone id
+  (`src/web.js:26-58`).
+- **Canonical message keys:** `messageKey` (`src/web.js:11-16`).
+- **SQLite settings:** WAL, `synchronous=FULL`, a 0600 file, additive migrations guarded by
+  `PRAGMA table_info` (`src/web.js:60-102`).
+- **Composer controls:** `replyControls` and `normalizeComposerText`, including the
+  English/Hebrew Send labels (`src/web-browser.js:134-154`).
+- **CDP primitives:** loopback target discovery and a timeout on every call
+  (`src/web-browser.js:395-567`), reshaped into one long-lived session.
+- **Socket health and native reconnect:** `watchSocket` (`src/web-browser.js:412-475`).
+- **Background-tab protection:** focus emulation and lifecycle `active`
+  (`src/web-browser.js:518-523`).
+- **Webhook sender basics:** HTTPS only, no URL credentials, no redirects, 10 s timeout
+  (`src/grokbot.js`).
+- **Config bootstrap:** `web-init`'s 0600 template (`bin/whatsapp-for-agents.js:53-70`).
+
+**Rebuild:**
+- ingest (screen polling → store listener);
+- the CDP session model;
+- delivery (no lock, no ordering, no expiry);
+- the read and reply commands;
+- status;
+- the CLI and config handling.
+
+**Delete:**
+- the Cloud receiver (`src/service.js`, `src/whatsapp.js`, `src/inbox.js`, `src/grokbot.js`'s
+  notification parsing);
+- listed mode and the DOM bubble reader (`readPage`, `readChatList`);
+- the policy layer and navigation machinery (`src/web-scope.js`);
+- `src/web.js`;
+- their tests, which are replaced by 0.3 tests.
