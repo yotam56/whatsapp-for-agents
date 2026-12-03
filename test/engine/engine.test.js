@@ -18,6 +18,11 @@ function fakeSession(handler = () => ({})) {
     closed: false,
     async call(method, params = {}, opts = {}) {
       this.calls.push({ method, params, opts });
+      // Like Chrome: enabling Runtime reports the existing execution contexts.
+      if (method === 'Runtime.enable') {
+        this.emit('Runtime.executionContextCreated', { context: { id: 1, origin: 'https://web.whatsapp.com', auxData: { isDefault: true } } });
+        this.emit('Runtime.executionContextCreated', { context: { id: 2, origin: 'chrome-extension://abc', auxData: { isDefault: false } } });
+      }
       return handler(method, params, opts);
     },
     on(event, cb) {
@@ -102,12 +107,52 @@ test('a Runtime.bindingCalled event reaches onMessage', async () => {
   const got = [];
   engine.onMessage(m => got.push(m));
   const message = { id: 'M1', chat: { id: '1555000111@c.us', type: 'direct', name: null }, type: 'text' };
-  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', payload: JSON.stringify({ kind: 'message', event: 'add', message }) });
-  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', payload: JSON.stringify({ kind: 'heartbeat' }) });
-  session.emit('Runtime.bindingCalled', { name: 'other', payload: JSON.stringify({ kind: 'message', message }) });
-  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', payload: 'not json' });
-  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', payload: JSON.stringify({ kind: 'message', message: { id: 5 } }) });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 1, payload: JSON.stringify({ kind: 'message', event: 'add', message }) });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 1, payload: JSON.stringify({ kind: 'heartbeat' }) });
+  session.emit('Runtime.bindingCalled', { name: 'other', executionContextId: 1, payload: JSON.stringify({ kind: 'message', message }) });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 1, payload: 'not json' });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 1, payload: JSON.stringify({ kind: 'message', message: { id: 5 } }) });
   assert.deepEqual(got, [message]);
+});
+
+test('bindingCalled is accepted only from WhatsApp Web execution contexts', async () => {
+  const { engine, session } = setup({ handler: pageHandler() });
+  await engine.attach();
+  const got = [];
+  engine.onMessage(m => got.push(m.id));
+  const payload = id => JSON.stringify({ kind: 'message', message: { id, chat: { id: '1555000111@c.us' } } });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 2, payload: payload('EXT') });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', payload: payload('NOCTX') });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 1, payload: payload('OK1') });
+  // The tab navigates elsewhere: the old context goes away and a foreign one appears.
+  session.emit('Runtime.executionContextsCleared', {});
+  session.emit('Runtime.executionContextCreated', { context: { id: 3, origin: 'https://example.test', auxData: { isDefault: true } } });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 1, payload: payload('STALE') });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 3, payload: payload('FORGED') });
+  // WhatsApp Web reloads in a new context.
+  session.emit('Runtime.executionContextCreated', { context: { id: 4, origin: 'https://web.whatsapp.com', auxData: { isDefault: true } } });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 4, payload: payload('OK2') });
+  session.emit('Runtime.executionContextDestroyed', { executionContextId: 4 });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 4, payload: payload('GONE') });
+  assert.deepEqual(got, ['OK1', 'OK2']);
+});
+
+test('attach and health drop the session when the tab is no longer a WhatsApp Web target', async () => {
+  let targets = [TARGET];
+  const { engine, session } = setup({ handler: pageHandler(), listTargets: async () => targets });
+  await engine.attach();
+  assert.equal((await engine.health()).attached, true);
+  targets = []; // the tab navigated off web.whatsapp.com, so the filtered list no longer has it
+  const h = await engine.health();
+  assert.equal(h.tab, 'missing');
+  assert.equal(h.attached, false);
+  assert.equal(session.closed, true);
+  targets = [TARGET];
+  const again = setup({ handler: pageHandler(), listTargets: async () => targets });
+  await again.engine.attach();
+  targets = [{ ...TARGET, id: 'T9' }, { ...TARGET, id: 'T8' }];
+  assert.deepEqual(await again.engine.attach(), { ok: false, fault: 'multiple_whatsapp_tabs' });
+  assert.equal(again.session.closed, true);
 });
 
 test('a throwing subscriber does not stop other subscribers', async () => {
@@ -117,7 +162,7 @@ test('a throwing subscriber does not stop other subscribers', async () => {
   engine.onMessage(() => { throw new Error('boom'); });
   engine.onMessage(m => got.push(m.id));
   const message = { id: 'M1', chat: { id: '1555000111@c.us' } };
-  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', payload: JSON.stringify({ kind: 'message', message }) });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 1, payload: JSON.stringify({ kind: 'message', message }) });
   assert.deepEqual(got, ['M1']);
   assert.ok(logs.some(l => l.level === 'error'));
 });
@@ -182,7 +227,7 @@ test('health re-installs when listener heartbeats stop', async () => {
   });
   await engine.attach();
   clock.advance(10_000);
-  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', payload: JSON.stringify({ kind: 'heartbeat' }) });
+  session.emit('Runtime.bindingCalled', { name: '__wfaEmit', executionContextId: 1, payload: JSON.stringify({ kind: 'heartbeat' }) });
   await engine.health();
   assert.equal(installs, 1);
   clock.advance(20_000);
@@ -302,6 +347,13 @@ test('a chat mismatch at click fails closed without confirming', async () => {
   await engine.attach();
   assert.deepEqual(await engine.send({ chatId: '1555000111@c.us', text: 'hi' }), { status: 'failed', code: 'chat_mismatch' });
   assert.ok(!order.includes('confirm'));
+});
+
+test('a chat switch at click that cannot clear the target draft logs draft_left', async () => {
+  const { engine, logs } = sendSetup({ click: () => value({ ok: false, code: 'chat_mismatch', cleared: false }) });
+  await engine.attach();
+  assert.deepEqual(await engine.send({ chatId: '1555000111@c.us', text: 'hi' }), { status: 'failed', code: 'chat_mismatch' });
+  assert.ok(logs.some(l => l.code === 'draft_left'));
 });
 
 test('a persistent chat mismatch at verify never types', async () => {

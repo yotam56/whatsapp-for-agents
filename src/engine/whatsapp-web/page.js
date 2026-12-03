@@ -6,6 +6,7 @@
 
 export function normalizeMessage(m) {
   try {
+    if (window.location?.origin !== 'https://web.whatsapp.com') return null;
     const jid = value => {
       const raw = typeof value === 'string' ? value : value?._serialized;
       if (typeof raw !== 'string' ||
@@ -133,6 +134,7 @@ export function normalizeMessage(m) {
 // node side can tell a reloaded page (no heartbeats) from a quiet one.
 export function installListener(normalize, heartbeatMs) {
   try {
+    if (window.location?.origin !== 'https://web.whatsapp.com') return { ok: false, reason: 'wrong_origin' };
     let Msg = null;
     try { Msg = window.require('WAWebCollections')?.Msg; } catch { /* store missing */ }
     if (typeof Msg?.on !== 'function') return { ok: false, reason: 'msg_collection_unavailable' };
@@ -176,27 +178,48 @@ export function installListener(normalize, heartbeatMs) {
 // Chats whose last activity (Chat.t, seconds) is at or after sinceMs. Null when unreadable.
 export function listChats(sinceMs) {
   try {
+    if (window.location?.origin !== 'https://web.whatsapp.com') return null;
     const jid = value => {
       const raw = typeof value === 'string' ? value : value?._serialized;
       if (typeof raw !== 'string' ||
         !/^[a-z0-9.:_-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us|broadcast|newsletter)$/i.test(raw)) return null;
       return raw.replace(/@s\.whatsapp\.net$/i, '@c.us');
     };
-    let Chat = null;
-    try { Chat = window.require('WAWebCollections')?.Chat; } catch { /* store missing */ }
+    const isPn = value => /^[1-9]\d{5,14}@c\.us$/.test(value ?? '');
+    let collections = null;
+    try { collections = window.require('WAWebCollections'); } catch { /* store missing */ }
+    const Chat = collections?.Chat;
+    // Same LID -> phone rule as normalizeMessage, so chat ids agree across methods.
+    const linkedPhone = lid => {
+      try {
+        const contact = collections?.Contact?.get?.(lid);
+        const pub = jid(contact?.phoneNumber);
+        const internal = jid(contact?.__x_phoneNumber);
+        if (isPn(pub) && isPn(internal) && pub !== internal) return null;
+        const pn = isPn(pub) ? pub : isPn(internal) ? internal : null;
+        const contactId = jid(contact?.id);
+        return pn && (!contactId || contactId === lid || contactId === pn) ? pn : null;
+      } catch { return null; }
+    };
     const models = Chat?.getModelsArray?.() ?? Chat?.models;
     if (!Array.isArray(models)) return null;
     const out = [];
+    const byId = new Map();
     for (const chat of models) {
-      const id = jid(chat?.id);
-      if (!id || /@(?:broadcast|newsletter)$/.test(id)) continue;
+      const raw = jid(chat?.id);
+      if (!raw || /@(?:broadcast|newsletter)$/.test(raw)) continue;
+      const id = raw.endsWith('@lid') ? linkedPhone(raw) ?? raw : raw;
       const t = Number(chat.t);
       if (chat.t == null || !Number.isFinite(t) || t <= 0) continue;
       const lastTs = t * 1000;
       if (lastTs < sinceMs) continue;
       const title = chat.formattedTitle ?? chat.name;
-      out.push({ id, name: typeof title === 'string' && title ? title : null,
-        type: id.endsWith('@g.us') ? 'group' : 'direct', lastTs });
+      const known = byId.get(id);
+      if (known) { known.lastTs = Math.max(known.lastTs, lastTs); continue; } // a LID chat and its phone chat
+      const entry = { id, name: typeof title === 'string' && title ? title : null,
+        type: id.endsWith('@g.us') ? 'group' : 'direct', lastTs };
+      byId.set(id, entry);
+      out.push(entry);
     }
     return out;
   } catch {
@@ -209,10 +232,39 @@ export function listChats(sinceMs) {
 // maxCalls loads were made. `complete` says whether sinceMs is covered.
 export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
   try {
+    if (window.location?.origin !== 'https://web.whatsapp.com') return { messages: [], complete: false, reason: 'wrong_origin' };
+    const jid = value => {
+      const raw = typeof value === 'string' ? value : value?._serialized;
+      if (typeof raw !== 'string' || !/^[a-z0-9.:_-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us)$/i.test(raw)) return null;
+      return raw.replace(/@s\.whatsapp\.net$/i, '@c.us');
+    };
+    const isPn = value => /^[1-9]\d{5,14}@c\.us$/.test(value ?? '');
     let collections = null;
     try { collections = window.require('WAWebCollections'); } catch { /* store missing */ }
+    const linkedPhone = lid => {
+      try {
+        const contact = collections?.Contact?.get?.(lid);
+        const pub = jid(contact?.phoneNumber);
+        const internal = jid(contact?.__x_phoneNumber);
+        if (isPn(pub) && isPn(internal) && pub !== internal) return null;
+        const pn = isPn(pub) ? pub : isPn(internal) ? internal : null;
+        const contactId = jid(contact?.id);
+        return pn && (!contactId || contactId === lid || contactId === pn) ? pn : null;
+      } catch { return null; }
+    };
+    // Chat.get, or for a phone id the single LID chat linked to it (spec 6.4: same chat).
     let chat = null;
-    try { chat = collections?.Chat?.get?.(chatId) ?? null; } catch { chat = null; }
+    try {
+      chat = collections?.Chat?.get?.(chatId) ?? null;
+      if (!chat && isPn(chatId)) {
+        const all = collections?.Chat?.getModelsArray?.() ?? collections?.Chat?.models;
+        const linked = (Array.isArray(all) ? all : []).filter(c => {
+          const id = jid(c?.id);
+          return id?.endsWith('@lid') && linkedPhone(id) === chatId;
+        });
+        chat = linked.length === 1 ? linked[0] : null;
+      }
+    } catch { chat = null; }
     if (!chat) return { messages: [], complete: false, reason: 'chat_not_found' };
     const modelsOf = () => {
       const models = chat.msgs?.getModelsArray?.() ?? chat.msgs?.models;
@@ -252,6 +304,7 @@ export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
 // `watch` (watchSocket) is passed in so its self-heal runs on each health check.
 export function readState(watch) {
   const out = { store: false, state: null, syncing: null, socket: null, version: null, account: null, listenerInstalled: false };
+  try { if (window.location?.origin !== 'https://web.whatsapp.com') return out; } catch { return out; }
   const load = name => {
     try { return typeof window.require === 'function' ? window.require(name) ?? null : null; } catch { return null; }
   };
@@ -375,6 +428,7 @@ export async function sendViaComposer(chatId, draft, phase, options) {
   const opts = options && typeof options === 'object' ? options : {};
   if (opts.quote !== undefined && opts.quote !== null) return { ok: false, code: 'quote_unsupported' };
   try {
+    if (window.location?.origin !== 'https://web.whatsapp.com') return { ok: false, code: 'wrong_origin' };
     const jid = value => {
       const raw = typeof value === 'string' ? value : value?._serialized;
       if (typeof raw !== 'string' || !/^[a-z0-9.:_-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us)$/i.test(raw)) return null;
@@ -447,24 +501,56 @@ export async function sendViaComposer(chatId, draft, phase, options) {
         ['send', 'שלח'].includes(label(button)) || button.matches(marker) || !!button.querySelector(marker));
       const button = candidates.length === 1 ? candidates[0] : null;
       const sendEnabled = !!button && !button.matches(':disabled') && !button.closest('[aria-disabled="true"], [inert]');
-      return { composer, button, sendEnabled };
+      return { main, composer, button, sendEnabled };
     };
     const textOf = composer => normalize(composer?.innerText);
-    // Remove our draft. When the target chat is still active, whatever the composer holds was
-    // typed by us (verify required it empty). When another chat is active, only remove text that
-    // is exactly our draft, so an owner's draft in that chat is never touched.
-    const clear = () => {
-      const { composer } = controls();
-      if (!composer) return false;
-      const text = textOf(composer);
-      if (!text) return true;
-      if (!sameChat(activeChatId(), chatId) && text !== target) return false;
+    const headerOf = main => main?.querySelector?.('header') ?? null;
+    // DOM identity evidence (0.2): header data-chat-id / data-jid and the chat jid inside message
+    // node data-ids in #main. The store's active chat can change before #main re-renders, so any
+    // evidence naming another chat fails closed. No evidence at all is not a contradiction.
+    const domContradicts = main => {
+      const ids = [];
+      const header = headerOf(main);
+      for (const attr of ['data-chat-id', 'data-jid']) {
+        const id = jid(header?.getAttribute?.(attr));
+        if (id) ids.push(id);
+      }
+      for (const node of main?.querySelectorAll?.('[data-id]') ?? []) {
+        const match = /^(?:true|false)_([a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us))_/i.exec(node?.getAttribute?.('data-id') ?? '');
+        const id = match ? jid(match[1]) : null;
+        if (id) ids.push(id);
+      }
+      return ids.some(id => !sameChat(id, chatId));
+    };
+    // Verify records the exact #main, composer and header nodes it checked; click and clear
+    // require those same connected nodes, so a re-render between phases fails closed.
+    const anchored = (main, composer) => {
+      const anchor = window.__wfaSend;
+      const header = headerOf(main);
+      return !!anchor && anchor.chatId === chatId && anchor.draft === target &&
+        !!main && anchor.main === main && main.isConnected === true &&
+        !!composer && anchor.composer === composer && composer.isConnected === true &&
+        anchor.header === header && (header?.innerText ?? null) === anchor.headerText;
+    };
+    const wipe = composer => {
       try {
         composer.focus();
         window.document.execCommand('selectAll', false);
         window.document.execCommand('delete', false);
-      } catch { /* checked below */ }
-      return !textOf(controls().composer);
+      } catch { /* checked by the caller */ }
+    };
+    // Remove our draft. `true` only when the composer is provably the target chat's (store active
+    // chat is the target and the nodes are the ones verify anchored) and is now empty. Otherwise
+    // WhatsApp may still keep our draft in the target chat, so report false; visible text that is
+    // exactly our draft is still removed, and any other text (an owner's draft) is never touched.
+    const clear = () => {
+      const { main, composer } = controls();
+      if (composer && sameChat(activeChatId(), chatId) && anchored(main, composer)) {
+        if (textOf(composer)) wipe(composer);
+        return !textOf(controls().composer);
+      }
+      if (composer && textOf(composer) === target) wipe(composer);
+      return false;
     };
     const ownDraftIds = chat => modelsOf(chat?.msgs)
       .filter(m => m?.id?.fromMe === true && typeof m.id.id === 'string' && normalize(m.body) === target)
@@ -484,22 +570,28 @@ export async function sendViaComposer(chatId, draft, phase, options) {
       return { ok: true };
     }
     if (phase === 'verify') {
+      delete window.__wfaSend;
       if (!sameChat(activeChatId(), chatId)) return { ok: false, code: 'chat_mismatch', pending: true };
-      const { composer } = controls();
+      const { main, composer } = controls();
+      if (domContradicts(main)) return { ok: false, code: 'chat_mismatch', pending: true, reason: 'dom_evidence' };
       if (!composer) return { ok: false, code: 'send_unavailable', pending: true, reason: 'composer_not_found' };
       if (textOf(composer)) return { ok: false, code: 'composer_busy' };
       composer.focus();
       if (window.document.activeElement !== composer) return { ok: false, code: 'send_unavailable', pending: true, reason: 'focus_failed' };
+      const header = headerOf(main);
+      window.__wfaSend = { chatId, draft: target, main, composer, header, headerText: header?.innerText ?? null };
       return { ok: true };
     }
     if (phase === 'click') {
-      if (!sameChat(activeChatId(), chatId)) return { ok: false, code: 'chat_mismatch', cleared: clear() };
-      const { composer, button, sendEnabled } = controls();
-      if (!composer) return { ok: false, code: 'chat_mismatch', cleared: false };
+      const { main, composer, button, sendEnabled } = controls();
+      if (!sameChat(activeChatId(), chatId) || !composer || !anchored(main, composer) || domContradicts(main)) {
+        return { ok: false, code: 'chat_mismatch', cleared: clear() };
+      }
       if (textOf(composer) !== target) return { ok: false, code: 'chat_mismatch', pending: true };
       if (!button || !sendEnabled) return { ok: false, code: 'send_unavailable', pending: true };
       const before = ownDraftIds(findChat());
       const at = Date.now();
+      delete window.__wfaSend;
       button.click();
       return { ok: true, before, at };
     }
@@ -525,8 +617,10 @@ export function probe() {
   const report = {
     require: typeof window.require === 'function', modules: {}, functions: {}, quoteCandidates: [],
     socketStates: null, streamExports: null, state: null, stream: null, version: null, account: null,
-    counts: { chats: null, msgs: null }, listenerInstalled: false,
+    counts: { chats: null, msgs: null }, listenerInstalled: false, origin: false,
   };
+  try { report.origin = !(window.location?.origin !== 'https://web.whatsapp.com'); } catch { report.origin = false; }
+  if (!report.origin) return report;
   const load = name => {
     try {
       const mod = report.require ? window.require(name) : null;

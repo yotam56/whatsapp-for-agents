@@ -34,6 +34,7 @@ function setWindow(modules = {}, extra = {}) {
       if (!(name in modules)) throw new Error(`Module ${name} not found`);
       return modules[name];
     },
+    location: { origin: 'https://web.whatsapp.com' },
     ...extra,
   };
   return globalThis.window;
@@ -327,14 +328,32 @@ function fakeDom({ composerText = '', sendLabel = 'Send' } = {}) {
     click() { this.clicks++; },
   };
   const footer = { querySelectorAll: () => [button] };
-  const composer = {
-    innerText: composerText,
-    closest: sel => (sel === 'footer' ? footer : null),
-    focus() { document.activeElement = composer; },
+  const makeComposer = text => {
+    const node = {
+      innerText: text, isConnected: true,
+      closest: sel => (sel === 'footer' ? footer : null),
+      focus() { document.activeElement = node; },
+    };
+    return node;
   };
-  const main = { querySelectorAll: sel => (sel.includes('contenteditable') ? [composer] : []) };
-  document.querySelector = sel => (sel === '#main' ? main : null);
-  return { document, button, composer };
+  const attrs = {};
+  const header = { getAttribute: name => attrs[name] ?? null, innerText: 'Contact A', isConnected: true };
+  const dom = { composer: makeComposer(composerText), nodes: [] };
+  const main = {
+    isConnected: true,
+    querySelector: sel => (sel === 'header' ? header : null),
+    querySelectorAll: sel => (sel.includes('contenteditable') ? [dom.composer]
+      : sel.includes('data-id') ? dom.nodes : []),
+  };
+  dom.main = main;
+  document.querySelector = sel => (sel === '#main' ? dom.main : null);
+  return {
+    document, button, header, attrs,
+    get composer() { return dom.composer; },
+    // Re-render: a new composer node (old one detached), as when #main switches chats.
+    rerender(text = '') { dom.composer.isConnected = false; dom.composer = makeComposer(text); },
+    setMessageIds(ids) { dom.nodes = ids.map(id => ({ getAttribute: name => (name === 'data-id' ? id : null) })); },
+  };
 }
 
 function sendSetup({ active = '1555000111@c.us', composerText = '', chats, contacts = [] } = {}) {
@@ -347,7 +366,7 @@ function sendSetup({ active = '1555000111@c.us', composerText = '', chats, conta
   const opened = [];
   store.WAWebCmd = { Cmd: { openChatBottom: chat => { opened.push(chat); activeId = chat.id._serialized; } } };
   setWindow(store, { document: dom.document });
-  return { ...dom, store, opened, setActive: id => { activeId = id; } };
+  return Object.assign(dom, { store, opened, setActive: id => { activeId = id; } });
 }
 
 test('sendViaComposer returns quote_unsupported for a quote before touching anything', async () => {
@@ -393,6 +412,7 @@ test('sendViaComposer verify fails closed on another active chat and on a busy c
 
 test('sendViaComposer click re-verifies chat and draft before clicking Send', async () => {
   const s = sendSetup();
+  assert.equal((await sendViaComposer('1555000111@c.us', 'hi there', 'verify')).ok, true);
   s.composer.innerText = 'hi there';
   const out = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
   assert.equal(out.ok, true);
@@ -401,20 +421,22 @@ test('sendViaComposer click re-verifies chat and draft before clicking Send', as
   assert.equal(typeof out.at, 'number');
 });
 
-test('sendViaComposer click on a changed chat clears our draft and sends nothing', async () => {
+test('sendViaComposer click on a changed chat removes visible draft text but reports cleared:false', async () => {
   const s = sendSetup();
+  await sendViaComposer('1555000111@c.us', 'hi there', 'verify');
   s.composer.innerText = 'hi there';
   s.setActive('1555000222@c.us');
   const out = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
   assert.equal(out.ok, false);
   assert.equal(out.code, 'chat_mismatch');
-  assert.equal(out.cleared, true);
+  assert.equal(out.cleared, false); // the target chat may still hold our draft
   assert.equal(s.button.clicks, 0);
   assert.equal(s.composer.innerText, '');
 });
 
 test('sendViaComposer click on a changed chat leaves text that is not ours', async () => {
   const s = sendSetup();
+  await sendViaComposer('1555000111@c.us', 'hi there', 'verify');
   s.composer.innerText = 'owner text';
   s.setActive('1555000222@c.us');
   const out = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
@@ -426,6 +448,7 @@ test('sendViaComposer click on a changed chat leaves text that is not ours', asy
 
 test('sendViaComposer click waits (pending) while the draft does not match yet', async () => {
   const s = sendSetup();
+  await sendViaComposer('1555000111@c.us', 'hi there', 'verify');
   s.composer.innerText = 'hi th';
   const out = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
   assert.equal(out.ok, false);
@@ -434,6 +457,114 @@ test('sendViaComposer click waits (pending) while the draft does not match yet',
   const cleared = await sendViaComposer('1555000111@c.us', 'hi there', 'clear');
   assert.deepEqual(cleared, { ok: true, cleared: true });
   assert.equal(s.composer.innerText, '');
+});
+
+test('sendViaComposer click without a verify anchor sends nothing', async () => {
+  const s = sendSetup();
+  s.composer.innerText = 'hi there';
+  const out = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
+  assert.equal(out.code, 'chat_mismatch');
+  assert.equal(s.button.clicks, 0);
+});
+
+test('sendViaComposer click fails closed when #main re-rendered since verify (render lag)', async () => {
+  const s = sendSetup({ active: '1555000222@c.us' });
+  // The store switched to the target, but #main still shows the previous chat's composer.
+  await sendViaComposer('1555000111@c.us', 'hi there', 'open');
+  assert.equal((await sendViaComposer('1555000111@c.us', 'hi there', 'verify')).ok, true);
+  s.rerender('hi there');
+  const out = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
+  assert.equal(out.ok, false);
+  assert.equal(out.code, 'chat_mismatch');
+  assert.equal(out.cleared, false);
+  assert.equal(s.button.clicks, 0);
+});
+
+test('sendViaComposer click fails closed when the header text changed since verify', async () => {
+  const s = sendSetup();
+  await sendViaComposer('1555000111@c.us', 'hi there', 'verify');
+  s.composer.innerText = 'hi there';
+  s.header.innerText = 'Contact B';
+  const out = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
+  assert.equal(out.code, 'chat_mismatch');
+  assert.equal(s.button.clicks, 0);
+});
+
+test('sendViaComposer verify and click refuse DOM evidence that contradicts the target', async () => {
+  const s = sendSetup();
+  s.attrs['data-chat-id'] = '1555000222@c.us';
+  const wrongHeader = await sendViaComposer('1555000111@c.us', 'hi', 'verify');
+  assert.equal(wrongHeader.code, 'chat_mismatch');
+  assert.equal(wrongHeader.pending, true);
+  s.attrs['data-chat-id'] = '1555000111@c.us';
+  s.setMessageIds(['false_1555000222@c.us_X1']);
+  assert.equal((await sendViaComposer('1555000111@c.us', 'hi', 'verify')).code, 'chat_mismatch');
+  s.setMessageIds(['false_1555000111@c.us_X1', 'true_1555000111@c.us_X2']);
+  assert.equal((await sendViaComposer('1555000111@c.us', 'hi', 'verify')).ok, true);
+  s.composer.innerText = 'hi';
+  s.setMessageIds(['false_1555000222@c.us_X3']);
+  const out = await sendViaComposer('1555000111@c.us', 'hi', 'click');
+  assert.equal(out.code, 'chat_mismatch');
+  assert.equal(s.button.clicks, 0);
+});
+
+test('sendViaComposer accepts LID evidence linked to a phone target', async () => {
+  const lid = '88001122@lid';
+  const s = sendSetup({ chats: [chatModel(lid)], active: lid,
+    contacts: [{ id: { _serialized: lid }, phoneNumber: '1555000111@c.us' }] });
+  s.setMessageIds([`false_${lid}_X1`]);
+  assert.equal((await sendViaComposer('1555000111@c.us', 'hi', 'verify')).ok, true);
+});
+
+test('sendViaComposer clear after a re-render reports cleared:false', async () => {
+  const s = sendSetup();
+  await sendViaComposer('1555000111@c.us', 'hi there', 'verify');
+  s.composer.innerText = 'hi there';
+  s.rerender('');
+  assert.deepEqual(await sendViaComposer('1555000111@c.us', 'hi there', 'clear'), { ok: true, cleared: false });
+});
+
+test('page functions refuse to run off the WhatsApp Web origin', async () => {
+  const chat = chatModel('1555000111@c.us');
+  chat.msgs.models.push(msg({ id: 'N1' }));
+  const store = storeWith({ chats: [chat] });
+  store.WAWebCmd = { Cmd: { openChatBottom() { throw new Error('must not be called'); } } };
+  setWindow(store, { location: { origin: 'https://example.test' }, __wfaEmit: () => {} });
+  assert.equal(normalizeMessage(msg()), null);
+  assert.equal(installListener(normalizeMessage, 60_000).ok, false);
+  assert.equal(globalThis.window.__wfaListener, undefined);
+  assert.equal(listChats(0), null);
+  assert.equal((await loadMessages('1555000111@c.us', 0, normalizeMessage, 10)).messages.length, 0);
+  const state = readState(watchSocket);
+  assert.equal(state.store, false);
+  assert.equal(state.account, null);
+  for (const phase of ['open', 'verify', 'click', 'clear', 'confirm']) {
+    const out = await sendViaComposer('1555000111@c.us', 'hi', phase, {});
+    assert.equal(out.ok, false, phase);
+    assert.equal(out.code, 'wrong_origin', phase);
+  }
+  assert.equal(probe().origin, false);
+  assert.deepEqual(probe().modules, {});
+});
+
+test('listChats returns the phone id for a LID chat linked to a phone', () => {
+  const lid = '88001122@lid';
+  setWindow(storeWith({
+    chats: [chatModel(lid, { t: T }), chatModel('77009988@lid', { t: T })],
+    contacts: [{ id: { _serialized: lid }, phoneNumber: '1555000111@c.us' }],
+  }));
+  assert.deepEqual(listChats(0).map(c => c.id), ['1555000111@c.us', '77009988@lid']);
+});
+
+test('loadMessages accepts the phone id for a LID-keyed chat', async () => {
+  const lid = '88001122@lid';
+  const chat = chatModel(lid);
+  chat.msgs.models.push(msg({ id: 'N1', remote: lid }));
+  chat.msgs.msgLoadState = { noEarlierMsgs: true };
+  setWindow(storeWith({ chats: [chat], contacts: [{ id: { _serialized: lid }, phoneNumber: '1555000111@c.us' }] }));
+  const out = await loadMessages('1555000111@c.us', 0, normalizeMessage, 10);
+  assert.equal(out.complete, true);
+  assert.deepEqual(out.messages.map(m => [m.id, m.chat.id]), [['N1', '1555000111@c.us']]);
 });
 
 test('sendViaComposer confirm returns the new own message id with the draft body', async () => {

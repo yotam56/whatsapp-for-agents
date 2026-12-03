@@ -14,6 +14,7 @@ import { CdpSession, listTargets as defaultListTargets } from './cdp.js';
 import * as page from './page.js';
 
 const BINDING = '__wfaEmit';
+const SITE_ORIGIN = 'https://web.whatsapp.com';
 const BIND_FLAG = '--remote-debugging-address=127.0.0.1';
 
 // `(fn)(arg1, arg2, ...)` with functions inlined by source and values as JSON.
@@ -61,6 +62,9 @@ export function createWhatsAppWebEngine({
   let session = null;
   let targetId = null;
   let lastHeartbeat = 0;
+  // Execution contexts whose origin is WhatsApp Web. The binding survives navigation, so a call
+  // from any other context (another site in the tab, an extension world) is ignored.
+  const trustedContexts = new Set();
   const subscribers = new Set();
   let launches = 0;
   let nextLaunchAt = 0;
@@ -77,6 +81,7 @@ export function createWhatsAppWebEngine({
     const s = session;
     session = null;
     targetId = null;
+    trustedContexts.clear();
     if (s) { try { s.close(); } catch { /* already closed */ } }
   }
 
@@ -86,8 +91,15 @@ export function createWhatsAppWebEngine({
     return response?.result?.value;
   }
 
+  function onContextCreated(params) {
+    const context = params?.context;
+    if (context && context.origin === SITE_ORIGIN) trustedContexts.add(context.id);
+    else if (context) trustedContexts.delete(context.id);
+  }
+
   function onBinding(params) {
     if (params?.name !== BINDING) return;
+    if (!trustedContexts.has(params.executionContextId)) return;
     let payload;
     try { payload = JSON.parse(params.payload); } catch { return; }
     if (payload?.kind === 'heartbeat') { lastHeartbeat = clock.now(); return; }
@@ -109,8 +121,13 @@ export function createWhatsAppWebEngine({
     return result?.ok === true;
   }
 
+  // Lists WhatsApp Web targets. A session whose target left the filtered list (closed, or
+  // navigated off web.whatsapp.com) is closed: nothing in that tab is trusted any more.
   async function targetsOrNull() {
-    try { return await listTargets(port); } catch { return null; }
+    let targets;
+    try { targets = await listTargets(port); } catch { return null; }
+    if (session && !targets.some(target => target.id === targetId)) closeSession();
+    return targets;
   }
 
   function requireSession() {
@@ -144,7 +161,7 @@ export function createWhatsAppWebEngine({
       const targets = await targetsOrNull();
       if (!targets) return { ok: false, fault: 'chrome_unreachable' };
       if (!targets.length) return { ok: false, fault: 'whatsapp_tab_missing' };
-      if (targets.length > 1) return { ok: false, fault: 'multiple_whatsapp_tabs' };
+      if (targets.length > 1) { closeSession(); return { ok: false, fault: 'multiple_whatsapp_tabs' }; }
       const [target] = targets;
       let s = live();
       if (!s || targetId !== target.id) {
@@ -152,6 +169,9 @@ export function createWhatsAppWebEngine({
         try { s = await connect(target.webSocketDebuggerUrl); } catch { return { ok: false, fault: 'chrome_unreachable' }; }
         session = s;
         targetId = target.id;
+        s.on('Runtime.executionContextCreated', onContextCreated);
+        s.on('Runtime.executionContextDestroyed', p => trustedContexts.delete(p?.executionContextId));
+        s.on('Runtime.executionContextsCleared', () => trustedContexts.clear());
         s.on('Runtime.bindingCalled', onBinding);
         s.on('close', () => { if (session === s) { session = null; targetId = null; } });
       }
