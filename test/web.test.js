@@ -14,12 +14,13 @@ const snapshot = (...messages) => ({ chat, messages });
 
 test('a group info drawer cannot turn a participant telephone into chat identity', () => {
   const header = { innerText: 'Synthetic group', getAttribute: () => null, querySelectorAll: () => [] };
+  const author = { getAttribute: key => key === 'title' ? '+15550100001' : null, querySelector: () => null };
   const bubble = {
     getAttribute: field => field === 'data-id' ? '3AGROUP' : null,
     isConnected: true,
     classList: { contains: () => false },
     closest() { return this; },
-    querySelector: () => null,
+    querySelector: selector => selector.includes('message-author') ? author : null,
   };
   const main = { contains: () => true, querySelector: () => header, querySelectorAll: () => [bubble] };
   const drawer = {
@@ -30,11 +31,16 @@ test('a group info drawer cannot turn a participant telephone into chat identity
   };
   const document = { querySelector: selector => selector === '#main' ? main : drawer };
   const window = { __waBridgeDrawer: { header, main, anchor: bubble, anchorId: '3AGROUP', headerText: header.innerText } };
-  const result = runInNewContext(`(${readPage.toString()})(null, { fresh: true, readOnly: true })`, {
+  const context = {
     document, window, location: { origin: 'https://web.whatsapp.com' },
-  });
+  };
+  const inspect = () => runInNewContext(`(${readPage.toString()})(null, { fresh: true, readOnly: true })`, context);
+  const result = inspect();
   assert.equal(result.idFormat, 'bare');
   assert.equal(result.chat, undefined);
+  drawer.getAttribute = key => key === 'data-group-id' ? 'fixture@g.us' : null;
+  assert.equal(inspect().chat, 'fixture@g.us');
+  assert.equal(inspect().messages[0].senderId, null, 'a numeric display title is not sender evidence');
 });
 
 test('existing inbox keeps reply state and reports timing only for measured events', (t) => {
