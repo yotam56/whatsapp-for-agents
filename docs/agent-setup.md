@@ -10,7 +10,7 @@ You need a shell on the bridge host, now and every time a message arrives, becau
 4. Run `status`. Expect `session: "WORKING"`, no faults and exit code 0. Ask the owner to send one test message from another phone. Check that the routine ran, `status` shows the event delivered, and the reply arrived. State whether setup is installed, watching, or live verified.
 
 Troubleshooting:
-- `status` exits 1: read `faults` and `warnings`. A wrong webhook key parks events instead of retrying; fix the key, then `retry --parked`.
+- `status` exits 1: read `faults` and `warnings`. A wrong webhook key parks events instead of retrying and raises `webhook_failing` after 5 minutes; fix the key, then `retry --parked`.
 - `logged_out` or `SCAN_QR_CODE`: the owner must scan the QR code again.
 - `coverage_gap` or `send_unknown`: review the chat on the phone, then `resolve ID`. Never resend after `send_unknown`.
 - `doctor --probe` checks the WhatsApp Web internals the bridge depends on. Run it after a WhatsApp Web update breaks something. It attaches only when no watcher is running; with a watcher alive it reports the watcher's snapshot. Share its output freely: ids are masked.

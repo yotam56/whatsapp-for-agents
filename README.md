@@ -81,13 +81,13 @@ X-Delivery-Attempt: 1
 User-Agent: whatsapp-for-agents/0.3.0
 ```
 
-The body is an envelope: `object` (`whatsapp_web`), `type` (`message`, `fault` or `recovered`), `engine`, `account` (`id`, `phone`, the assistant account itself) and `event` (for `message`). The event shape follows the official WhatsApp Cloud API's field names but is **not compatible** with it. Receivers must ignore types they do not know.
+The body is an envelope: `object` (`whatsapp_web`), `type` (`message`, `fault` or `recovered`), `engine`, `account` (`id`, `phone`, the assistant account itself), and `event` (for `message`) or `fault` (for `fault` and `recovered`, see [Status, faults and recovery](#status-faults-and-recovery)). The event shape follows the official WhatsApp Cloud API's field names but is **not compatible** with it. Receivers must ignore types they do not know.
 
 **Receiver rules.**
 - Dedupe by event id (`X-Event-Id`). Delivery is at-least-once: a lost 2xx means the same event is sent again.
 - Persist acceptance, or start the work durably, before returning 2xx. Success is any 2xx within 10 s.
 - Expect events out of order. One message is one event; a burst of three is three webhooks. `read` returns recent context.
-- 408, 429, 5xx and network errors retry with backoff (2 s doubling to 5 min) and never expire. Other 4xx responses and redirects **park** the event: it is kept, shown in `status`, and re-sent with `retry`. A wrong webhook key parks events, so check `status`.
+- 408, 429, 5xx and network errors retry with backoff (2 s doubling to 5 min) and never expire. Other 4xx responses and redirects **park** the event: it is kept, shown in `status`, and re-sent with `retry`. A wrong webhook key parks events and, after 5 minutes, raises `webhook_failing`, so check `status`.
 
 **What wakes the agent:** a new incoming message in a direct chat (text, quoted reply, image, video, document, sticker, voice or audio placeholder, or a message still undecryptable after 10 minutes, delivered once as `unsupported`). Groups, the account's own messages, reactions and system messages are recorded and readable but never wake. Messages loaded from history (catch-up or `history`) follow the same rules but wake only if newer than `covered_until` minus the 15-minute overlap, and a message older than the 30-day retention never wakes. Nothing the bridge sends can wake the agent, so loops are impossible.
 
@@ -95,7 +95,8 @@ The body is an envelope: `object` (`whatsapp_web`), `type` (`message`, `fault` o
 
 ```sh
 whatsapp-for-agents read EVENT_ID --context 20
-printf '%s' "Thanks, I'll check." | whatsapp-for-agents reply EVENT_ID
+printf '%s' "Thanks, I'll check." | whatsapp-for-agents reply EVENT_ID --idempotency-key EVENT_ID
+printf '%s' "Running late." | whatsapp-for-agents send 1555000111@c.us --idempotency-key note-1
 ```
 
 ## Commands
@@ -145,6 +146,7 @@ All output is JSON on stdout. Errors are `{"error":{"code","message","retryable"
 | `stdin_required` | No text on stdin |
 | `send_unavailable` | WhatsApp Web was not ready to type into (open-chat command, composer or Send button missing or disabled, page error). Nothing was sent |
 | `send_failed` | The engine reported a failure without a code. Nothing was sent |
+| `invalid_request` | The watcher could not read the stored request. Nothing was sent |
 | `watcher_not_running` | Start the watcher; retryable |
 | `watcher_already_running` | `watch` only: another watcher holds the lock |
 | `internal_error` | Unexpected bridge error |
@@ -167,7 +169,7 @@ Values in `--env-file` override the process environment. `GROKBOT_WEBHOOK_URL` a
 
 ## Status, faults and recovery
 
-`status` prints JSON and exits **1 if any fault is active or the watcher is not alive** (no heartbeat for 10 s). It shows `session` (`STARTING`, `SCAN_QR_CODE`, `WORKING`, `FAILED`, `STOPPED`), the account, faults with `since`, `lastMessageAt`, `coveredUntil`, outbox counts, parked events with a warning, the last 20 events, and p50/p95/p99 of `observed_to_dispatch_ms` over the last hour. Parked events do not change the exit code, so look for the warning.
+`status` prints JSON and exits **1 if any fault is active or the watcher is not alive** (no heartbeat for 10 s). It shows `session` (`STARTING`, `SCAN_QR_CODE`, `WORKING`, `FAILED`, `STOPPED`), the account, faults with `since`, `lastMessageAt`, `coveredUntil`, outbox counts, parked events with a warning, the last 20 events, and p50/p95/p99 of `observed_to_dispatch_ms` over the last hour. Parked events alone do not change the exit code, so look for the warning; but deliveries parked by a 3xx or 4xx (for example a wrong key) raise `webhook_failing` after 5 minutes.
 
 `doctor` attaches to the page only when no watcher is running. With a watcher alive it reports the watcher's snapshot instead, so it never installs a second listener. It exits 1 when it finds a problem.
 
@@ -176,12 +178,17 @@ Values in `--env-file` override the process environment. `GROKBOT_WEBHOOK_URL` a
 | `chrome_unreachable`, `whatsapp_tab_missing`, `multiple_whatsapp_tabs` | Chrome or the tab is unusable |
 | `logged_out`, `account_conflict`, `account_restricted`, `version_deprecated` | WhatsApp Web's own state |
 | `socket_disconnected`, `listener_unavailable` | No connection, or WhatsApp's internals changed (there is no DOM fallback) |
-| `webhook_failing` | Delivery failing for over 5 minutes |
+| `webhook_failing` | Delivery failing for over 5 minutes, counting retries and events parked by a 3xx/4xx (detail: last HTTP status, parked count). Clears on the next 2xx |
 | `database_error` | Database writes failing for over a minute |
 | `coverage_gap` | A period could not be proven covered (chat id and range). Needs `resolve` |
 | `send_unknown` | A send's outcome is unknown. Needs `resolve` after you check the phone |
 
-Conditions clear themselves when they end. `coverage_gap` and `send_unknown` clear only with `resolve ID`. Faults are logged to stderr as JSON lines and, best effort, posted to the webhook as `fault` and `recovered`; `status` and the log are authoritative.
+Conditions clear themselves when they end. `coverage_gap` and `send_unknown` clear only with `resolve ID`. Every fault and recovery is logged to stderr as a JSON line; `status` and the log are authoritative. Best effort, faults are also posted to the webhook with the same envelope (`object`, `type`, `engine`, `account`) and a `fault` object:
+
+- `type: "fault"`: `fault` is `{ "id", "reason", "key", "since", "detail" }`. `reason` is the fault code, `key` the chat id (`coverage_gap`), request id (`send_unknown`) or `""`, `since` an ISO time, and `detail` an object or `null`. A condition is posted once it has lasted 60 s and again every 30 minutes while it lasts; an attention item is posted once.
+- `type: "recovered"`: `fault` is `{ "id", "reason", "key", "since", "recovered_at" }`, posted once for a fault whose `fault` post was delivered.
+
+A post counts as reported only after a 2xx; until then the watcher keeps trying it.
 
 **Supervision.** Run the watcher under launchd. It handles SIGINT/SIGTERM (drains up to 10 s, exits 130/143). If its main loop stalls for 90 s a watchdog thread kills it with SIGKILL (exit status 137) so the supervisor restarts it. A second watcher exits with `watcher_already_running`.
 
@@ -213,7 +220,7 @@ CI never touches WhatsApp. Before relying on a new install or a new WhatsApp Web
 
 ## Upgrading from 0.2
 
-Read the [CHANGELOG](CHANGELOG.md) first; the five steps are there. In short: stop the 0.2 watcher, install 0.3.0, rename the env variables, point `WHATSAPP_WEB_DB` at the old database (it migrates in place, no replay), and update the agent's routine. Undelivered 0.2 events are imported as `parked` and are never re-sent on their own; use `retry --parked` if you want them. `web-watch`, `web-status`, `web-read` and `web-reply` keep working for one minor version with a warning.
+Read the [CHANGELOG](CHANGELOG.md) first; the five steps are there. In short: stop the 0.2 watcher, install 0.3.0, rename the env variables, point `WHATSAPP_WEB_DB` at the old database (it migrates in place with no replay: the first `watch` attach records every message WhatsApp Web already holds as seen, without waking), and update the agent's routine. Undelivered 0.2 events are imported as `parked` and are never re-sent on their own; use `retry --parked` if you want them. `web-watch`, `web-status`, `web-read` and `web-reply` keep working for one minor version with a warning.
 
 ## Terms of service
 
