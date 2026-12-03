@@ -1,9 +1,10 @@
 # WhatsApp for Agents
 
-> Install a local personal WhatsApp Web watcher and wake Grok Bot through a webhook.
+> A small, auditable bridge that wakes an AI agent through a webhook when a WhatsApp Web direct message arrives, and lets it read and reply with CLI commands.
 
 ## Start here
 
 - [Agent setup prompt](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/docs/agent-setup.md)
-- [Grok Bot routine prompt](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/docs/agent-prompt.md)
-- [Installation](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/README.md)
+- [Agent routine prompt](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/docs/agent-prompt.md)
+- [README: install, contract, commands](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/README.md)
+- [Changelog and upgrade steps](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/CHANGELOG.md)

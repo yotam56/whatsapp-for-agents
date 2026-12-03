@@ -1,0 +1,34 @@
+# Changelog
+
+## 0.3.0
+
+A rewrite for reliable wake, read and reply. **Breaking.**
+
+### Added
+- One watcher listens to WhatsApp Web's in-memory message store over a loopback CDP session. One tab covers every chat, and nothing is clicked or marked read.
+- One webhook per waking message, dispatched immediately, with a durable SQLite outbox: retries with backoff and no expiry, parking for other 4xx, receiver dedupe by `X-Event-Id`.
+- Catch-up after every reconnect and overlapping reconciliation every 30 s. Unprovable coverage raises a `coverage_gap` fault.
+- `read`, `history`, `reply` and `send`, with at-most-once sends, idempotency keys, a burst limit and echo correlation.
+- `status` with session state, faults, latency percentiles and exit codes; `doctor` and `doctor --probe`; `retry`; `resolve`; `init`.
+- Chrome relaunch from `WHATSAPP_WEB_CHROME_CMD`, a single-watcher lock, a watchdog thread, and launchd templates in `examples/launchd`.
+- Trust checks in CI: no npm dependencies, and network APIs only in the webhook client and the engine.
+
+### Breaking changes
+- The webhook payload is a new envelope (`object`, `type`, `engine`, `account`, `event`). Events carry one message each, with official-Cloud-API-style field names.
+- Env names are `WHATSAPP_WEB_*`. `GROKBOT_WEBHOOK_URL` and `GROKBOT_WEBHOOK_KEY` still work with a warning.
+- Removed: the Cloud API receiver (`serve`, `preview`, `grokbot`), `src/service.js`, `src/whatsapp.js`, `src/inbox.js`; listed mode and DOM scanning (no DOM fallback); single-tab sidebar navigation; the policy layer (`WHATSAPP_WEB_OWNERS`, reply policy, no-reply, approval tokens, `trusted`, `replyAllowed`, `--approved-by-owner`); the per-chat agent lock and `held` state; `WHATSAPP_WEB_CHATS` and `WHATSAPP_WEB_SCOPE`.
+- Removed commands: `web-init`, `web-list`, `web-doctor`, `web-unread`, `web-approve`. `web-complete` and `web-resolve` do nothing and warn.
+- `web-watch`, `web-status`, `web-read` and `web-reply` remain as deprecated aliases for one minor version.
+- Messages are no longer held for 2 s to batch; every message is its own event.
+- `--quote` and sends to a number never chatted with fail (`quote_unsupported`, `invalid_target`) until `doctor --probe` confirms the needed WhatsApp Web APIs on a live account.
+
+### Upgrading from 0.2
+1. Stop the 0.2 watcher and any process supervising it. Back up the old database file.
+2. Install the 0.3.0 tag: `npm install -g git+https://github.com/yotam56/whatsapp-for-agents.git#v0.3.0`.
+3. Update the env file: keep the webhook URL and key (renamed to `WHATSAPP_WEB_WEBHOOK_URL` and `WHATSAPP_WEB_WEBHOOK_KEY` or left as the old names for now), drop the removed variables, and point `WHATSAPP_WEB_DB` at the existing database. It migrates in place with no replay: messages already in WhatsApp Web are recorded as seen, and undelivered 0.2 events are imported as `parked`.
+4. Update the agent routine to [docs/agent-prompt.md](docs/agent-prompt.md): the webhook type is `message`, the commands are `read` and `reply`, and there is no `web-complete`. Keep Chrome on the same profile; one WhatsApp tab only.
+5. Start `whatsapp-for-agents --env-file .env.web watch` under launchd (see `examples/launchd`), run `doctor` and `status`, and send a test message. Run `retry --parked` only if you want the old undelivered events delivered.
+
+## 0.2.0
+
+The WhatsApp Web screen-polling bridge and Cloud API receiver.

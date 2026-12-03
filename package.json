@@ -1,7 +1,7 @@
 {
   "name": "whatsapp-for-agents",
-  "version": "0.2.0",
-  "description": "Wake Grok Bot from your local personal WhatsApp Web session",
+  "version": "0.3.0",
+  "description": "Wake an AI agent through a webhook when a WhatsApp Web message arrives, and read and reply from the CLI",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -13,9 +13,12 @@
   "files": [
     "bin/",
     "src/",
+    "examples/",
     ".env.example",
-    "docs/",
+    "docs/agent-prompt.md",
+    "docs/agent-setup.md",
     "llms.txt",
+    "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md"
   ],
@@ -30,5 +33,11 @@
   "bugs": {
     "url": "https://github.com/yotam56/whatsapp-for-agents/issues"
   },
-  "keywords": ["whatsapp", "grokbot", "ai-agents", "webhook", "notifications"]
+  "keywords": [
+    "whatsapp",
+    "ai-agents",
+    "webhook",
+    "cli",
+    "notifications"
+  ]
 }

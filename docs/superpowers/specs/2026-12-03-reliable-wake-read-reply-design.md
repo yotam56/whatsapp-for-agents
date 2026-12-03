@@ -254,6 +254,8 @@ agent ──────────────────┘  (runs the CLI o
   2. its message timestamp is ≥ `baseline_at − 5 min` (clock-skew allowance between phone and host).
 
   Everything else is recorded without waking.
+  - Messages loaded from history (catch-up, `history`) follow the same wake rules, but only wake
+    if newer than `covered_until − overlap`. Messages older than the 30-day retention never wake.
   - Order does **not** decide newness. A late message from a sender who was offline, with an older
     timestamp than messages already seen, still wakes.
   - Older history pulled in by sync or by scrolling up is older than the baseline, or already
@@ -349,7 +351,8 @@ The bridge only makes sure text lands exactly where the agent pointed it:
   display name or a search.
 - The id must be technically valid: a direct (`@c.us`, `@lid`) or group (`@g.us`) chat id. For a
   chat not yet in the store, the number must exist on WhatsApp (store lookup). Otherwise the send
-  fails with `invalid_target`.
+  fails with `invalid_target`. Until the probe confirms a number-exists API, a send to a number
+  never chatted with always fails with `invalid_target`.
 - **Never** to `status@broadcast`, channels or newsletters.
 - A LID chat and its linked phone chat count as the same chat when the store links them (keep
   0.2's alias table).
@@ -368,6 +371,8 @@ carry `from.phone` and `from_me`.
     it on a live account; the requirements below apply to either path.
   - `--quote` uses the store's reply-to-message command on the same path. If the probe shows it is
     unavailable, `--quote` fails with `quote_unsupported` and never sends without the quote.
+    Until `doctor --probe` identifies the reply command, the composer path returns
+    `quote_unsupported` for every `--quote`.
 - **Requirements:**
   1. Resolve the target chat by id. Verify the store's chat object id equals the target immediately
      before the send call. For the composer path, verify the open chat id before typing and again
@@ -467,7 +472,7 @@ Any active fault makes `status` unhealthy.
 - Log SIGINT and SIGTERM, drain in-flight work for up to 10 s, then exit 130 or 143.
 - **The watchdog runs off the main event loop** (for example, a worker thread), because a watchdog on
   a blocked loop cannot rescue itself. If the main loop makes no progress for 90 s, it logs and
-  kills the process (exit 1) so the supervisor restarts it.
+  kills the process with SIGKILL (exit status 137) so the supervisor restarts it.
 - Database errors in the watch loop never crash it. They are logged and retried, with
   `busy_timeout` 5 s. If writes keep failing for more than 60 s, raise `database_error`.
 

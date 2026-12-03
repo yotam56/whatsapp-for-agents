@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template: runs the watcher and restarts it whenever it exits (crash, watchdog kill, signal).
+  Replace the /path/to placeholders, then:
+    cp this-file ~/Library/LaunchAgents/com.example.whatsapp-for-agents.watch.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.whatsapp-for-agents.watch.plist
+  Find the install path with: command -v whatsapp-for-agents (launchd has a minimal PATH, so use
+  absolute paths for both node and the CLI). Keep the env file private (chmod 600).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.whatsapp-for-agents.watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/node</string>
+    <string>--</string>
+    <string>/path/to/whatsapp-for-agents/bin/whatsapp-for-agents.js</string>
+    <string>--env-file</string>
+    <string>/path/to/.env.web</string>
+    <string>watch</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/bridge-directory</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>/path/to/logs/watch.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/logs/watch.err.log</string>
+</dict>
+</plist>
