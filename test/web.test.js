@@ -5,13 +5,114 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { readActiveStore, readPage, sendReply } from '../src/web-browser.js';
-import { claimDelivery, openWebInbox, recordSnapshot, webStatus } from '../src/web.js';
+import { readActiveStore, readPage, sendReply, watchSocket, withPage } from '../src/web-browser.js';
+import { claimDelivery, openWebInbox, recordSnapshot, recordSocketHealth, webStatus } from '../src/web.js';
 import { chatAccess, mayReply, webConfig } from '../src/web-scope.js';
 
 const chat = 'fixture@c.us';
 const msg = (id, outgoing = false, text = 'fixture') => ({ chat, id, outgoing, text });
 const snapshot = (...messages) => ({ chat, messages });
+
+test('watch attachments request focus and active lifecycle before reading the page', async () => {
+  const calls = [];
+  class BrowserSocket extends EventTarget {
+    static OPEN = 1;
+    readyState = 1;
+    send(payload) {
+      const { id, method, params } = JSON.parse(payload);
+      calls.push([method, params]);
+      const response = method.startsWith('Emulation.') ? { error: {} } : { result: { result: { value: true } } };
+      this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, ...response }) }));
+    }
+    close() {}
+  }
+  const attach = runInNewContext(`(${withPage.toString()})`, { WebSocket: BrowserSocket, AbortController, AbortSignal });
+  const target = { webSocketDebuggerUrl: 'ws://127.0.0.1/fixture' };
+  assert.equal(await attach(target, page => page.evaluate('true'), { activate: true }), true);
+  assert.deepEqual(calls, [
+    ['Emulation.setFocusEmulationEnabled', { enabled: true }],
+    ['Page.setWebLifecycleState', { state: 'active' }],
+    ['Runtime.evaluate', { expression: 'true', returnByValue: true }],
+  ]);
+  calls.length = 0;
+  await attach(target, page => page.evaluate('true'));
+  assert.deepEqual(calls.map(([method]) => method), ['Runtime.evaluate']);
+});
+
+test('socket health waits ten seconds and rate-limits the native reconnect', () => {
+  let time = 0;
+  let attempts = 0;
+  const socket = { state: 'OPENING', reconnect() { assert.equal(this, socket); attempts++; } };
+  const window = { require: name => name === 'WAWebSocketModel' ? { Socket: socket } : null };
+  const document = { querySelector: () => ({}) };
+  const navigator = { onLine: true };
+  const poll = runInNewContext(`(${watchSocket.toString()})`, {
+    location: { origin: 'https://web.whatsapp.com' }, window, document, navigator, performance: { now: () => time },
+  });
+  assert.equal(poll().stalled, false);
+  time = 9999;
+  assert.equal(poll().stalled, false);
+  time++;
+  assert.equal(poll().reconnect, 'requested');
+  assert.equal(poll().attemptAt, null);
+  assert.equal(attempts, 1);
+  time += 59_999;
+  assert.equal(poll().attemptAt, null);
+  time++;
+  assert.equal(poll().reconnect, 'requested');
+  assert.equal(attempts, 2);
+  socket.state = 'CONNECTED';
+  assert.equal(poll().stalled, false);
+  socket.state = 'TIMEOUT';
+  assert.equal(poll().stalled, false);
+  navigator.onLine = false;
+  time += 70_000;
+  assert.equal(poll().reconnect, 'offline');
+  socket.state = 'CONFLICT';
+  assert.equal(poll().reconnect, 'manual');
+  socket.state = 'UNPAIRED';
+  assert.equal(poll().reconnect, 'manual');
+  assert.equal(attempts, 2);
+});
+
+test('socket monitoring uses only the named reconnect fallback and tolerates a missing module', () => {
+  let time = 0;
+  let attempts = 0;
+  const socket = { state: 'DISCONNECTED' };
+  const backend = { triggerReconnectSocket() { assert.equal(this, backend); attempts++; } };
+  const window = { require: name => name === 'WAWebSocketModel' ? { Socket: socket } : { BackendEventBus: backend } };
+  const poll = runInNewContext(`(${watchSocket.toString()})`, {
+    location: { origin: 'https://web.whatsapp.com' }, window,
+    document: { querySelector: () => ({}) }, navigator: { onLine: true }, performance: { now: () => time },
+  });
+  poll();
+  time += 10_000;
+  assert.equal(poll().reconnect, 'requested');
+  assert.equal(attempts, 1);
+  window.require = name => name === 'WAWebSocketModel' ? { Socket: socket } : null;
+  time += 60_000;
+  assert.equal(poll().reconnect, 'unavailable');
+  window.require = () => { throw new Error('missing'); };
+  assert.equal(poll().socketState, 'UNKNOWN');
+  assert.equal(attempts, 1);
+});
+
+test('socket status remembers resume attempts while showing the current state', () => {
+  const db = openWebInbox(':memory:');
+  try {
+    const status = () => JSON.parse(db.prepare("SELECT value FROM web_runtime WHERE key = 'socketHealth'").get().value);
+    const attemptAt = '2026-01-01T00:00:00.000Z';
+    const healthy = { socketState: 'CONNECTED', stalled: false };
+    recordSocketHealth(db, [healthy, { socketState: 'TIMEOUT', stalled: true, reconnect: 'requested', attemptAt }]);
+    assert.deepEqual(status(), { socketState: 'TIMEOUT', socketStalled: true, socketReconnect: 'requested',
+      lastResumeAt: attemptAt, resumeCount: 1 });
+    recordSocketHealth(db, [healthy]);
+    assert.deepEqual(status(), { socketState: 'CONNECTED', socketStalled: false, socketReconnect: null,
+      lastResumeAt: attemptAt, resumeCount: 1 });
+  } finally {
+    db.close();
+  }
+});
 
 test('a group info drawer cannot turn a participant telephone into chat identity', () => {
   const header = { innerText: 'Synthetic group', getAttribute: () => null, querySelectorAll: () => [] };

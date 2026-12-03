@@ -409,7 +409,72 @@ export async function targets(port) {
   });
 }
 
-export async function withPage(target, work) {
+export function watchSocket() {
+  const unavailable = { socketState: 'UNKNOWN', stalled: false, reconnect: null, attemptAt: null };
+  if (location.origin !== 'https://web.whatsapp.com') return unavailable;
+  let socket;
+  let state;
+  try {
+    socket = window.require?.('WAWebSocketModel')?.Socket;
+    state = socket?.state;
+  } catch {
+    // A missing module is not evidence of a disconnected socket.
+  }
+  if (typeof state !== 'string' || !/^[A-Z][A-Z_]{0,31}$/.test(state)) {
+    const monitor = window.__waBridgeSocketWatch;
+    if (monitor) {
+      monitor.since = null;
+      monitor.reconnectSince = null;
+      monitor.reconnect = null;
+    }
+    return unavailable;
+  }
+  const now = performance.now();
+  const monitor = window.__waBridgeSocketWatch ??= {
+    socket: null, since: null, reconnectSince: null, lastAttempt: -Infinity, reconnect: null,
+  };
+  if (monitor.socket !== socket || state === 'CONNECTED') {
+    monitor.socket = socket;
+    monitor.since = null;
+    monitor.reconnectSince = null;
+    monitor.reconnect = null;
+  }
+  if (state === 'CONNECTED') return { ...unavailable, socketState: state };
+  monitor.since ??= now;
+  const stalled = now - monitor.since >= 10_000;
+  const status = { ...unavailable, socketState: state, stalled };
+  const canResume = ['OPENING', 'TIMEOUT', 'DISCONNECTED'].includes(state) && !!document.querySelector('#pane-side');
+  monitor.reconnectSince = canResume ? monitor.reconnectSince ?? now : null;
+  if (!stalled) return status;
+  if (!canResume) return { ...status, reconnect: 'manual' };
+  if (navigator.onLine === false) return { ...status, reconnect: 'offline' };
+  if (now - monitor.reconnectSince < 10_000) return { ...status, reconnect: 'waiting' };
+  if (now - monitor.lastAttempt < 60_000) return { ...status, reconnect: monitor.reconnect ?? 'cooldown' };
+  let target = socket;
+  let reconnect = socket.reconnect;
+  if (typeof reconnect !== 'function') {
+    try {
+      target = window.require('WAWebBackendEventBus')?.BackendEventBus;
+      reconnect = target?.triggerReconnectSocket;
+    } catch {
+      return { ...status, reconnect: 'unavailable' };
+    }
+  }
+  if (typeof reconnect !== 'function') return { ...status, reconnect: 'unavailable' };
+  monitor.lastAttempt = now;
+  monitor.reconnect = 'requested';
+  try {
+    // Let WhatsApp own the async reconnect loop. The next poll observes its state.
+    Promise.resolve(reconnect.call(target)).catch(() => {
+      if (monitor.lastAttempt === now && monitor.reconnect === 'requested') monitor.reconnect = 'failed';
+    });
+  } catch {
+    monitor.reconnect = 'failed';
+  }
+  return { ...status, reconnect: monitor.reconnect, attemptAt: new Date().toISOString() };
+}
+
+export async function withPage(target, work, { activate = false } = {}) {
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   const signal = AbortSignal.timeout(2500);
   // EventTarget's error events aren't handled by events.once when waiting for open.
@@ -450,7 +515,14 @@ export async function withPage(target, work) {
         try { socket.send(JSON.stringify({ id, method, params })); } catch { cancel(); }
       });
     }
+    if (activate) {
+      await Promise.allSettled([
+        call('Emulation.setFocusEmulationEnabled', { enabled: true }),
+        call('Page.setWebLifecycleState', { state: 'active' }),
+      ]);
+    }
     const evaluate = async (expression) => (await call('Runtime.evaluate', { expression, returnByValue: true })).result.value;
+    const socketHealth = () => evaluate(`(${watchSocket.toString()})()`);
     const dom = (action, options) => evaluate(`(${readPage.toString()})(${JSON.stringify(action)}, ${JSON.stringify(options)},
       ${readActiveStore.toString()}, ${replyControls.toString()}, ${normalizeComposerText.toString()})`);
     const unreadChats = () => evaluate(`location.origin === ${JSON.stringify(site)}
@@ -490,7 +562,7 @@ export async function withPage(target, work) {
       if (!/^[1-9]\d{5,14}$/.test(number)) return false;
       return call('Page.navigate', { url: `${site}/send?phone=${number}` }).then(result => !result.errorText);
     };
-    return await work({ call, evaluate, snapshot, chatList, openPhone, unreadChats });
+    return await work({ call, evaluate, snapshot, chatList, openPhone, unreadChats, socketHealth });
   } finally {
     socket.close();
   }
