@@ -146,3 +146,34 @@ test('a sidebar change caused by an outgoing bubble never wakes on older incomin
   assert.equal(await scanAll(db, page, () => true), '');
   assert.equal(db.prepare('SELECT COUNT(*) count FROM web_events').get().count, 0);
 });
+
+test('anonymous rows resolve to independently verified chats, and identical bare IDs stay separate', async (t) => {
+  const db = openWebInbox(':memory:');
+  t.after(() => db.close());
+  const other = '15550000002@c.us';
+  const ownerHint = 'hint:Fixture Owner';
+  const otherHint = 'hint:Copied owner title';
+  let current = direct;
+  let rows = [{ ...row(ownerHint, 'before'), chat: null, active: true }, { ...row(otherHint, 'before'), chat: null }];
+  const history = new Map([[direct, [bubble(direct, '3AOLD', 'baseline')]], [other, []]]);
+  const page = {
+    chatList: async (hint) => {
+      if (!hint) return { rows, rowCount: 2, unverified: 2 };
+      current = hint === ownerHint ? direct : other;
+      return true;
+    },
+    snapshot: async () => ({ chat: current, messages: history.get(current) }),
+  };
+  await scanAll(db, page, () => true);
+  history.get(direct).push(bubble(direct, '3ASHARED', 'first'));
+  history.get(other).push({ ...bubble(other, '3ASHARED', 'second'), senderName: 'Fixture Owner' });
+  rows = [rows[0], { ...rows[1], preview: 'second', unread: 1 }];
+  assert.equal(await scanAll(db, page, () => true), '');
+  assert.equal(current, direct);
+  await scanAll(db, page, () => true);
+  const events = db.prepare('SELECT id, chat, message_id FROM web_events ORDER BY seq').all();
+  assert.equal(events.length, 2);
+  assert.notEqual(events[0].id, events[1].id);
+  assert.equal(events[0].message_id, events[1].message_id);
+  assert.equal(chatAccess(webConfig({ WHATSAPP_WEB_OWNERS: '15550000001' }), events[1].chat).trusted, false);
+});

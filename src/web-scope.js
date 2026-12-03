@@ -5,6 +5,10 @@ function values(value = '') {
   return new Set(value.split(',').map(item => item.trim()).filter(Boolean));
 }
 
+function chats(value) {
+  return new Set([...values(value)].map(id => id.replace(/@s\.whatsapp\.net$/i, '@c.us')));
+}
+
 export function webConfig(env) {
   const scope = env.WHATSAPP_WEB_SCOPE ?? 'listed';
   if (!['all', 'listed'].includes(scope)) throw new Error('WHATSAPP_WEB_SCOPE must be all or listed.');
@@ -16,8 +20,8 @@ export function webConfig(env) {
   }
   const approvalHash = env.WHATSAPP_WEB_APPROVAL_HASH;
   if (approvalHash && !/^[a-f\d]{64}$/i.test(approvalHash)) throw new Error('WHATSAPP_WEB_APPROVAL_HASH must be a SHA-256 hex digest.');
-  return { scope, replyPolicy, owners, approvalHash, allowed: values(env.WHATSAPP_WEB_CHATS),
-    ignore: values(env.WHATSAPP_WEB_IGNORE), noReply: values(env.WHATSAPP_WEB_NO_REPLY) };
+  return { scope, replyPolicy, owners, approvalHash, allowed: chats(env.WHATSAPP_WEB_CHATS),
+    ignore: chats(env.WHATSAPP_WEB_IGNORE), noReply: chats(env.WHATSAPP_WEB_NO_REPLY) };
 }
 
 export function chatAccess(config, chat) {
@@ -44,6 +48,9 @@ export function installScope(db) {
     );
     CREATE TABLE IF NOT EXISTS web_chat_rows (
       chat TEXT PRIMARY KEY, snapshot TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS web_verified_rows (
+      hint TEXT PRIMARY KEY, chat TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS web_candidates (
       chat TEXT PRIMARY KEY, snapshot TEXT NOT NULL, retry_at INTEGER NOT NULL
@@ -97,18 +104,32 @@ export async function withBrowserLock(db, work, waitMs = 0) {
   }
 }
 
-export async function openVerifiedChat(page, chat) {
-  const before = await page.snapshot();
-  if (before?.chat === chat) return before;
-  if (!await page.chatList(chat)) return null;
+export async function openVerifiedChat(page, chat, hint = null) {
+  const before = await page.snapshot({ fresh: true });
+  if (chat && before?.chat === chat) return before;
+  const clicked = await page.chatList(hint ?? chat);
+  if (!clicked) {
+    const number = /^([1-9]\d{5,14})@(?:c\.us|s\.whatsapp\.net)$/.exec(chat ?? '')?.[1];
+    if (!number || !page.openPhone || !await page.openPhone(number)) return null;
+  }
   const deadline = performance.now() + 3000;
   while (performance.now() < deadline) {
     await delay(125);
-    const snapshot = await page.snapshot();
+    const snapshot = await page.snapshot({ fresh: true });
     if (snapshot?.chat === chat) return snapshot;
-    if (snapshot && snapshot.chat !== before?.chat) return null;
+    if (snapshot?.chat && snapshot.chat !== before?.chat) return chat ? null : snapshot;
   }
   return null;
+}
+
+export function rememberVerifiedRow(db, row, chat) {
+  if (!row) return;
+  db.prepare('INSERT INTO web_verified_rows VALUES (?, ?) ON CONFLICT (hint) DO UPDATE SET chat = excluded.chat')
+    .run(row.id, chat);
+}
+
+export function verifiedHint(db, chat) {
+  return db.prepare('SELECT hint FROM web_verified_rows WHERE chat = ? ORDER BY rowid DESC LIMIT 1').get(chat)?.hint;
 }
 
 export function chatCandidates(db, rows) {

@@ -4,12 +4,38 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { sendReply } from '../src/web-browser.js';
+import { runInNewContext } from 'node:vm';
+import { readPage, sendReply } from '../src/web-browser.js';
 import { claimDelivery, openWebInbox, recordSnapshot, webStatus } from '../src/web.js';
 
 const chat = 'fixture@c.us';
 const msg = (id, outgoing = false, text = 'fixture') => ({ chat, id, outgoing, text });
 const snapshot = (...messages) => ({ chat, messages });
+
+test('a group info drawer cannot turn a participant telephone into chat identity', () => {
+  const header = { innerText: 'Synthetic group', getAttribute: () => null, querySelectorAll: () => [] };
+  const bubble = {
+    getAttribute: field => field === 'data-id' ? '3AGROUP' : null,
+    isConnected: true,
+    classList: { contains: () => false },
+    closest() { return this; },
+    querySelector: () => null,
+  };
+  const main = { contains: () => true, querySelector: () => header, querySelectorAll: () => [bubble] };
+  const drawer = {
+    matches: selector => selector.includes('group-info'),
+    getAttribute: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [{ getAttribute: key => key === 'href' ? 'tel:+15550100001' : null }],
+  };
+  const document = { querySelector: selector => selector === '#main' ? main : drawer };
+  const window = { __waBridgeDrawer: { header, main, anchor: bubble, anchorId: '3AGROUP', headerText: header.innerText } };
+  const result = runInNewContext(`(${readPage.toString()})(null, { fresh: true, readOnly: true })`, {
+    document, window, location: { origin: 'https://web.whatsapp.com' },
+  });
+  assert.equal(result.idFormat, 'bare');
+  assert.equal(result.chat, undefined);
+});
 
 test('existing inbox keeps reply state and reports timing only for measured events', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'wa-web-timing-'));
@@ -123,4 +149,20 @@ test('a chat change after the click makes the send uncertain without clicking ag
   };
   assert.equal(await sendReply(page, msg('incoming'), 'reply', () => {}), 'unknown');
   assert.equal(clicks, 1);
+});
+
+test('a bare-message reply re-verifies identity before posting', async () => {
+  const calls = [];
+  let snapshots = 0;
+  const page = {
+    snapshot: async () => ++snapshots === 1
+      ? { ...snapshot(msg('3AFIXTURE')), token: 'fixture', idFormat: 'bare' }
+      : { ...snapshot(msg('3AFIXTURE')), chat: 'unexpected@c.us', token: 'other', idFormat: 'bare' },
+    evaluate: async (script) => {
+      calls.push(script.includes('button.click()') ? 'click' : 'insert');
+      return true;
+    },
+  };
+  await assert.rejects(sendReply(page, msg('3AFIXTURE'), 'reply', assert.fail), /Chat identity changed/);
+  assert.deepEqual(calls, ['insert']);
 });
