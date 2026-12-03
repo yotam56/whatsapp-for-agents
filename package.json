@@ -1,7 +1,7 @@
 {
   "name": "whatsapp-for-agents",
-  "version": "0.1.0",
-  "description": "Wake Grok Bot from signed WhatsApp Cloud API events with no LLM calls during detection",
+  "version": "0.2.0",
+  "description": "Wake Grok Bot from your local personal WhatsApp Web session",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -14,7 +14,8 @@
     "bin/",
     "src/",
     ".env.example",
-    "docs/agent-prompt.md",
+    "docs/",
+    "llms.txt",
     "CONTRIBUTING.md",
     "SECURITY.md"
   ],

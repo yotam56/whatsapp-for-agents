@@ -1,0 +1,9 @@
+# WhatsApp for Agents
+
+> Install a local personal WhatsApp Web watcher and wake Grok Bot through a webhook.
+
+## Start here
+
+- [Agent setup prompt](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/docs/agent-setup.md)
+- [Grok Bot routine prompt](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/docs/agent-prompt.md)
+- [Installation](https://raw.githubusercontent.com/yotam56/whatsapp-for-agents/main/README.md)

@@ -1,9 +1,17 @@
 #!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
 import { loadEnvFile, stdin, stdout } from 'node:process';
 import { grokBotSender, notificationFrom } from '../src/grokbot.js';
 
 const help = `Usage: whatsapp-for-agents [--env-file FILE] COMMAND
 
+  web-init [FILE]      Create a private browser config.
+  web-list             List chat IDs in open WhatsApp Web tabs.
+  web-watch            Watch approved open chats and wake Grok Bot.
+  web-read ID          Read the exact incoming message for an event.
+  web-reply ID         Reply with UTF-8 text from standard input.
+  web-status           Inspect recent browser events.
+  web-resolve ID       Release a reviewed uncertain reply without resending.
   preview              Print a notification read from standard input.
   grokbot              Send a notification from standard input to a Grok Bot routine.
   serve                Receive signed WhatsApp Cloud API events and wake Grok Bot.
@@ -39,6 +47,36 @@ async function run(args) {
     return;
   }
   const [command, id, action] = args;
+  if (command === 'web-init' && args.length <= 2) {
+    const path = id ?? '.env.web';
+    try {
+      writeFileSync(path, 'GROKBOT_WEBHOOK_URL=\nGROKBOT_WEBHOOK_KEY=\nWHATSAPP_WEB_CHATS=\n', { flag: 'wx', mode: 0o600 });
+      console.log(`Created private configuration at ${path}.`);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      console.log(`Using existing configuration at ${path}.`);
+    }
+    return;
+  }
+  const webCommands = ['web-list', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve'];
+  if (webCommands.includes(command)) {
+    const needsId = command === 'web-read' || command === 'web-reply';
+    if (args.length !== ((needsId || command === 'web-resolve') ? 2 : 1)) throw new Error('Invalid browser command arguments.');
+    const { runWeb } = await import('../src/web.js');
+    await runWeb(command, id, process.env, configuredSender, async () => {
+      if (stdin.isTTY) throw new Error('Pipe a reply to standard input.');
+      let reply = '';
+      stdin.setEncoding('utf8');
+      for await (const chunk of stdin) {
+        reply += chunk;
+        if (reply.length > 4000) throw new Error('Reply exceeds 4000 characters.');
+      }
+      reply = reply.replace(/\r\n/g, '\n').trim();
+      if (!reply) throw new Error('Reply text is empty.');
+      return reply;
+    });
+    return;
+  }
   if (command === 'serve' && args.length === 1) {
     const { startBridge, whatsAppConfig } = await import('../src/service.js');
     const port = Number(process.env.WHATSAPP_BRIDGE_PORT ?? '8787');

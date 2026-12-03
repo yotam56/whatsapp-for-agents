@@ -1,73 +1,46 @@
 # WhatsApp for Agents
 
-WhatsApp for Agents wakes your AI agent when a new WhatsApp message arrives. The first integration connects the WhatsApp Business Platform’s Cloud API to a Grok Bot webhook routine.
+Wake Grok Bot from a personal WhatsApp Web session and reply to the incoming chat. The bridge runs on the same machine as Chrome. It watches the rendered chat every 750 ms, sends a webhook for each new visible incoming message, and lets the agent read and reply by event ID. Watching and dispatch use zero LLM tokens.
 
-WhatsApp pushes events to the bridge. Detection, dispatch, and idle time use zero LLM tokens. Once woken, your agent uses its usual usage and billing settings.
+> **Ask your agent:** Connect my personal WhatsApp Web to you. Find `yotam56/whatsapp-for-agents` and follow [the agent setup prompt](docs/agent-setup.md). Set it up yourself and hand me the screen for any device-link approval.
 
-## Quickstart
+## Quick start
 
-With Node.js 22.13 or later installed, clone the project, install the CLI, and preview a sample event.
+1. Install with Node.js 22.13 or later.
 
-```sh
-git clone https://github.com/yotam56/whatsapp-for-agents.git
-cd whatsapp-for-agents
-npm install --global .
-node -p "JSON.stringify({id:'example-001',receivedAt:new Date().toISOString()})" | whatsapp-for-agents preview
-```
+   ```sh
+   npm install -g git+https://github.com/yotam56/whatsapp-for-agents.git
+   ```
 
-The preview prints the JSON that would be sent to Grok Bot. It works without a WhatsApp account, webhook key, or network request after installation.
+2. Start Chrome with a **dedicated browser profile** and a loopback-only debugging port. This Linux example uses Chrome; use your local Chrome or Chromium executable on other platforms.
 
-## Connect WhatsApp to Grok Bot
+   ```sh
+   google-chrome --user-data-dir="$HOME/.local/share/whatsapp-agent-chrome" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 https://web.whatsapp.com/
+   ```
 
-Use a **dedicated WhatsApp Business number** and allowlist a small set of trusted senders. Keeping the number separate from your personal WhatsApp keeps personal chats outside the integration. Tell participants that their messages can trigger an agent and explain any additional data access you grant it.
+   Link the account in WhatsApp’s official interface. Open the conversations the bot may handle, one per tab, and leave them at the latest messages. A dedicated personal number for the assistant keeps everyday conversations separate. Keep the debugging port private; it controls the whole browser profile.
 
-Live setup requires an eligible Cloud API account, a public HTTPS callback, and a Grok Bot routine. Check Meta’s terms for your market and use case before connecting a general-purpose assistant. The live integration reads signed Cloud API webhooks. Consumer WhatsApp Web automation and unofficial linked-device clients are outside the supported setup. [WhatsApp Business Platform terms](https://www.whatsapp.com/legal/WhatsApp-Terms-for-WhatsApp-Business-Platform) · [Meta’s guidance for AI providers](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing/ai-providers)
+3. Create a Grok Bot webhook routine using the [routine prompt](docs/agent-prompt.md). Prepare a private config file in your bridge working directory.
 
-1. Create a Grok Bot routine with a webhook trigger. Use the [agent prompt](docs/agent-prompt.md) as the routine’s instructions. The setup and usage details are in the [Grok Bot webhook documentation](https://docs.x.ai/grok-bot/skills-routines-and-automations#webhooks).
-2. Set up a Meta app with WhatsApp Cloud API and record the **App secret** and **Phone number ID**. Use Meta’s test number or a dedicated production number. [Meta Cloud API setup](https://developers.facebook.com/documentation/business-messaging/whatsapp/get-started)
-3. Copy `.env.example` to `.env` and fill in the values. Set `WHATSAPP_VERIFY_TOKEN` to a private random string you choose. Enter sender phone numbers as digits including the country code, or use exact business-scoped user IDs. Separate multiple senders with commas. Keep the environment file private.
+   ```sh
+   whatsapp-for-agents web-init
+   whatsapp-for-agents web-list
+   ```
 
-```sh
-whatsapp-for-agents --env-file .env serve
-```
+   Set `GROKBOT_WEBHOOK_URL`, `GROKBOT_WEBHOOK_KEY`, and `WHATSAPP_WEB_CHATS` in `.env.web`. The last field is a comma-separated list of exact IDs from the open chats you approved. Set `WHATSAPP_WEB_PORT` if using a different port. Use the same working directory for the watcher and routine, or set an absolute `WHATSAPP_WEB_DB`.
 
-4. Route a public HTTPS URL’s `/webhook` path to `http://127.0.0.1:8787/webhook` with your HTTPS reverse proxy or tunnel. Configure Meta’s webhook callback URL with that public path and the same verification token. Subscribe the app to the `messages` webhook field and connect it to the WhatsApp Business account. Keep the raw request body and signature header intact. [Meta webhook configuration](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/create-webhook-endpoint)
-5. Send one WhatsApp message from an allowlisted sender to the dedicated number. Check the Grok Bot routine’s run history and the bridge’s local delivery status.
+4. Start the watcher.
 
-```sh
-whatsapp-for-agents --env-file .env status
-```
+   ```sh
+   whatsapp-for-agents --env-file .env.web web-watch
+   ```
 
-To test only the Grok Bot connection, post a synthetic notification from the CLI. This starts a real routine run.
+   The first scan records the baseline. Send a new test message to an approved chat and confirm the reply in WhatsApp. Run the watcher under your host’s process supervisor for unattended use.
 
-```sh
-node -p "JSON.stringify({id:'example-001',receivedAt:new Date().toISOString()})" | whatsapp-for-agents --env-file .env grokbot
-```
+## What to expect
 
-## Event and delivery
+Browser detection targets under a second on a healthy local browser. The full reply also depends on Grok Bot starting its routine, generating a reply, and sending it. Measure the full path on your account before relying on a five-second reply.
 
-The event carries a stable, opaque ID and the message’s UTC timestamp. Message bodies, media, and sender identifiers stay out of the Grok Bot payload and the local inbox. If your routine needs message content, it needs separately authorized access.
+The watcher covers approved chats that have an open tab and a visible live message history. Chats without a tab, history that is no longer rendered, and WhatsApp UI changes can prevent delivery. The agent uses visible text; check the official app for collapsed messages or attachments. An uncertain send is held for human review. Use `web-status` to inspect events. After reviewing a held reply in WhatsApp, run `web-resolve EVENT_ID` to release the chat without resending. Review WhatsApp’s terms for your account and use this browser workflow only where authorized. [WhatsApp Terms](https://www.whatsapp.com/legal/terms-of-service)
 
-```json
-{
-  "type": "whatsapp.message.received",
-  "id": "example-001",
-  "receivedAt": "2026-12-02T10:30:00.000Z"
-}
-```
-
-The bridge checks each webhook signature, filters by recipient and sender, then commits new notifications to SQLite before acknowledging Meta. It keeps opaque event IDs to deduplicate provider retries. Preserve the database across restarts, and run `serve` under a process supervisor for unattended use. The default database is `.whatsapp-for-agents/events.sqlite` in the working directory. Use an absolute `WHATSAPP_BRIDGE_DB` for deployments or commands run from different directories.
-
-Grok Bot’s HTTP 200 means the routine accepted the event. Check Grok Bot for execution results. If delivery fails or the bridge stops during delivery, the event moves to **held**. Check the routine’s run history before retrying a held event. Use `dismiss` if it already ran or no longer needs delivery.
-
-```sh
-whatsapp-for-agents --env-file .env resolve EVENT_ID retry
-```
-
-An authorized event source can also use the `grokbot` command directly. Supply one JSON object with a stable `id` and UTC `receivedAt` per new message. That command sends once, so direct integrations handle their own persistence and deduplication.
-
-## Contributing
-
-Run `npm test` to check the webhook adapter with synthetic events. See the [contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
-
-Released under the [MIT License](LICENSE).
+Run `npm test` to verify the bridge with fixtures. [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT License](LICENSE)
