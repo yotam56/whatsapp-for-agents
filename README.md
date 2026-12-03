@@ -27,7 +27,7 @@ Wake Grok Bot from a personal WhatsApp Web session and reply to the incoming cha
    whatsapp-for-agents web-list --raw
    ```
 
-   Set `GROKBOT_WEBHOOK_URL`, `GROKBOT_WEBHOOK_KEY`, and `WHATSAPP_WEB_CHATS` in `.env.web`. The last field is a comma-separated list of exact IDs from the open chats you approved. Set `WHATSAPP_WEB_PORT` if using a different port. Use the same working directory for the watcher and routine, or set an absolute `WHATSAPP_WEB_DB`.
+   Set `GROKBOT_WEBHOOK_URL`, `GROKBOT_WEBHOOK_KEY`, and `WHATSAPP_WEB_CHATS` in `.env.web`. The last field is a comma-separated list of exact IDs from the open chats you approved. Set `WHATSAPP_WEB_PORT` if using a different port. Use the same environment file for the watcher and routine. A relative `WHATSAPP_WEB_DB` resolves from that file’s directory. When passing `--env-file`, set browser policy in that file.
 
 4. Start the watcher.
 
@@ -43,7 +43,7 @@ Browser detection targets under a second on a healthy local browser. Run `whatsa
 
 The watcher asks Chrome to emulate focus and activate each watched tab before a scan. In both modes, `web-status` returns a JSON object with the event array under `events` and socket health in `socketState`, `socketStalled`, `socketReconnect`, `lastResumeAt`, and `resumeCount`. A known state other than `CONNECTED` is marked stalled after 10 seconds. In a logged-in tab that stays in a recoverable state for 10 seconds, the watcher can request WhatsApp’s own reconnect once per minute per tab when Chrome is online. The timestamp and counter track reconnect attempts. `CONNECTED` confirms recovery.
 
-In listed mode, a new incoming message with visible text in an approved chat starts a Grok Bot run. Single-tab mode can also dispatch supported attachments. Idle scans, startup history, duplicates, and outgoing messages use zero model tokens. The durable queue dispatches up to four webhook requests in parallel across different chats. In each chat, a verified reply or `web-complete` normally releases the next event. A hold with `reply_block_reason: "composer"` also releases later events. Update an existing Grok Bot routine to the current prompt when upgrading.
+In listed mode, a new incoming message with visible text in an approved chat starts a Grok Bot run. Single-tab mode can also wake on supported attachments and expose their media type and caption. Idle scans, startup history, duplicates, and outgoing messages use zero model tokens. The durable queue dispatches up to four webhook requests in parallel across different chats. In each chat, a verified reply or `web-complete` normally releases the next event. A hold with `reply_block_reason: "composer"` also releases later events. Update an existing Grok Bot routine to the current prompt when upgrading.
 
 The watcher covers approved chats that have an open tab and a visible live message history. Chats without a tab, history that is no longer rendered, and WhatsApp UI changes can prevent delivery. The agent uses visible text; check the official app for collapsed messages or attachments. An uncertain send is held for human review. Use `web-status` to inspect events. After reviewing a held reply in WhatsApp, run `web-resolve EVENT_ID` to release the chat without resending. Review WhatsApp’s terms for your account and use this browser workflow only where authorized. [WhatsApp Terms](https://www.whatsapp.com/legal/terms-of-service)
 
@@ -84,3 +84,9 @@ Run `npm test` to verify the bridge with fixtures. [Contributing](CONTRIBUTING.m
 `web-send CHAT_ID` reads text from stdin. Use it for an explicit owner request to send to a verified owner chat or an allowlisted group. For a group, supply the owner token in a private file with `--approval-file FILE`. Keep the token out of chat and shell arguments. The CLI verifies the chat before typing and before clicking Send.
 
 The bridge records each send in SQLite. Repeating the same chat and text uses the same send record unless you give an explicit `--request-id ID`. Use a fresh request ID only for a separate, intentional message. Inspect `web-status` under `sends` and have the owner review held or uncertain sends before using `web-resolve ID`.
+
+## Optional WhatsApp Cloud API receiver
+
+The `serve` command handles signed Meta WhatsApp Cloud API callbacks separately from the personal browser bridge. Its webhook wakes your routine with an opaque ID. Browser commands work only with browser events, so configure a separate routine for Cloud API notifications. Use the variables in [the Cloud API example](.env.example). Inspect the Cloud queue with `status` and use `resolve ID retry` only after checking the routine history.
+
+Cloud capture accepts text, image, video, audio, and document messages from configured senders. It does not download media. The receiver validates the streaming HMAC and enforces a 3 MiB request body limit. Successful delivery records preserve deduplication across restarts. Keep the Cloud database private.

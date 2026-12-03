@@ -46,6 +46,7 @@ test('keeps the secret out of errors and does not retry uncertain delivery', asy
   const unexpected = grokBotSender(config, async () => {
     return new Response('test-key', { status: 202 });
   });
-  await assert.rejects(unexpected(notification), /HTTP 202/);
+  await unexpected(notification);
+  await assert.rejects(unexpected({ ...notification, type: 'whatsapp.fault' }), /HTTP 202/);
   assert.throws(() => grokBotSender({ ...config, url: 'http://example.com' }), /HTTPS URL/);
 });

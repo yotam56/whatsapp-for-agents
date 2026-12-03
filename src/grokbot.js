@@ -23,7 +23,7 @@ export function grokBotSender({ url, key }, send = fetch) {
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.hash) {
     throw new Error('Set GROKBOT_WEBHOOK_URL to the HTTPS URL for your Grok Bot routine.');
   }
-  if (!key || /\s/.test(key)) throw new Error('Set GROKBOT_WEBHOOK_KEY to the routine webhook key.');
+  if (!key || !/^[!-~]+$/.test(key)) throw new Error('Set GROKBOT_WEBHOOK_KEY to the routine webhook key.');
 
   return async (notification) => {
     let response;
@@ -36,11 +36,13 @@ export function grokBotSender({ url, key }, send = fetch) {
         signal: AbortSignal.timeout(10_000),
       });
     } catch {
-      throw new Error('Could not confirm webhook delivery. Check the routine history before retrying.');
+      throw Object.assign(new Error('Could not confirm webhook delivery. Check the routine history before retrying.'), { retryable: true });
     }
     void response.body?.cancel().catch(() => {});
-    if (response.status !== 200) {
-      throw new Error(`Grok Bot returned HTTP ${response.status}. Check the routine settings and run history.`);
+    const healthEvent = ['whatsapp.fault', 'whatsapp.recovered'].includes(notification.type);
+    if (healthEvent ? response.status !== 200 : response.status < 200 || response.status >= 300) {
+      throw Object.assign(new Error(`Grok Bot returned HTTP ${response.status}. Check the routine settings and run history.`),
+        { retryable: response.status === 429 || response.status >= 500 });
     }
   };
 }

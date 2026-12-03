@@ -24,15 +24,15 @@ export function webConfig(env) {
     ignore: chats(env.WHATSAPP_WEB_IGNORE), noReply: chats(env.WHATSAPP_WEB_NO_REPLY) };
 }
 
-export function chatAccess(config, chat) {
+export function chatAccess(config, chat, identitySource) {
   const chatType = chat.endsWith('@g.us') ? 'group' : 'direct';
   const phone = /^(\d+)@(?:c\.us|s\.whatsapp\.net)$/.exec(chat)?.[1];
-  return { chatType, trusted: chatType === 'direct' && config.owners.has(phone) };
+  return { chatType, trusted: chatType === 'direct' && identitySource !== 'contact_info' && config.owners.has(phone) };
 }
 
 export function mayReply(config, chat, approved, aliases = [], identitySource) {
   if (config.replyPolicy === 'none' || [chat, ...aliases].some(id => config.ignore.has(id) || config.noReply.has(id))) return false;
-  if (config.replyPolicy === 'all' || chatAccess(config, chat).trusted || approved) return true;
+  if (config.replyPolicy === 'all' || chatAccess(config, chat, identitySource).trusted || approved) return true;
   return chat.endsWith('@g.us') && config.replyAllow.has(chat) && verifiedGroupSource(identitySource);
 }
 
@@ -86,6 +86,9 @@ export function installScope(db) {
     CREATE INDEX IF NOT EXISTS seen_by_chat ON seen(chat);
     CREATE INDEX IF NOT EXISTS web_events_by_chat ON web_events(chat, delivery, reply);
   `);
+  if (!db.prepare('PRAGMA table_info(web_context)').all().some(column => column.name === 'identity_source')) {
+    db.exec('ALTER TABLE web_context ADD COLUMN identity_source TEXT');
+  }
   if (!db.prepare('PRAGMA table_info(web_candidates)').all().some(column => column.name === 'attempts')) {
     db.exec('ALTER TABLE web_candidates ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
   }

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { loadEnvFile, stdin, stdout } from 'node:process';
+import { parseEnv } from 'node:util';
 import { grokBotSender, notificationFrom } from '../src/grokbot.js';
 
 const help = `Usage: whatsapp-for-agents [--env-file FILE] COMMAND
@@ -43,21 +45,39 @@ async function readNotification() {
 }
 
 async function run(args) {
-  if (args[0] === '--env-file') {
-    if (!args[1]) throw new Error('Provide the environment file path after --env-file.');
-    loadEnvFile(args[1]);
-    args = args.slice(2);
+  let fileEnv;
+  let envPath;
+  const remaining = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg !== '--env-file' && !arg.startsWith('--env-file=')) {
+      remaining.push(arg);
+      continue;
+    }
+    if (envPath) throw new Error('Provide --env-file only once.');
+    envPath = arg === '--env-file' ? args[++index] : arg.slice('--env-file='.length);
+    if (!envPath || envPath.startsWith('--')) throw new Error('Provide the environment file path after --env-file.');
   }
+  if (envPath) {
+    fileEnv = parseEnv(readFileSync(envPath, 'utf8'));
+    loadEnvFile(envPath);
+  }
+  args = remaining;
   if (args.length === 0 || (args.length === 1 && ['--help', '-h'].includes(args[0]))) {
     stdout.write(help);
     return;
   }
   const [command, id, action] = args;
+  if (command === 'web-init' && ['--help', '-h'].includes(id) && args.length === 2) {
+    stdout.write(help);
+    return;
+  }
   if (command === 'web-init' && args.length <= 2) {
     const path = id ?? '.env.web';
     try {
       writeFileSync(path, `GROKBOT_WEBHOOK_URL=
 GROKBOT_WEBHOOK_KEY=
+# Browser policy is read from this file when using --env-file.
 WHATSAPP_WEB_SCOPE=listed
 WHATSAPP_WEB_CHATS=
 # WHATSAPP_WEB_OWNERS=
@@ -92,16 +112,28 @@ WHATSAPP_WEB_CHATS=
       }
     } else if (args.length !== (approved ? 3 : needsId || raw ? 2 : 1) || command === 'web-send') throw new Error('Invalid browser command arguments.');
     const { runWeb } = await import('../src/web.js');
-    await runWeb(command, id, process.env, configuredSender, async () => {
+    const env = { ...process.env };
+    if (fileEnv) {
+      const policies = ['SCOPE', 'CHATS', 'OWNERS', 'REPLY_POLICY', 'REPLY_ALLOW', 'IGNORE', 'NO_REPLY', 'APPROVAL_HASH'];
+      for (const suffix of policies) {
+        const key = 'WHATSAPP_WEB_' + suffix;
+        if (env[key] !== undefined && env[key] !== fileEnv[key]) console.error(`Using ${key} from --env-file.`);
+        delete env[key];
+        if (fileEnv[key] !== undefined) env[key] = fileEnv[key];
+      }
+      env.WHATSAPP_WEB_DB = resolve(dirname(resolve(envPath)), env.WHATSAPP_WEB_DB ?? '.whatsapp-for-agents/web.sqlite');
+    }
+    process.exitCode = await runWeb(command, id, env, configuredSender, async () => {
       if (stdin.isTTY) throw new Error('Pipe a reply to standard input.');
       let reply = '';
       stdin.setEncoding('utf8');
       for await (const chunk of stdin) {
         reply += chunk;
-        if (reply.length > 4000) throw new Error('Reply exceeds 4000 characters.');
+        if (reply.length > 16_384) throw new Error('Reply exceeds 4000 characters.');
       }
       reply = reply.replace(/\r\n/g, '\n').trim();
       if (!reply) throw new Error('Reply text is empty.');
+      if ([...reply].length > 4000) throw new Error('Reply exceeds 4000 characters.');
       return reply;
     }, approved, { raw, requestId, readApproval: approvalFile ? () => readFileSync(approvalFile, 'utf8').trim() : undefined });
     return;
@@ -111,7 +143,7 @@ WHATSAPP_WEB_CHATS=
     const port = Number(process.env.WHATSAPP_BRIDGE_PORT ?? '8787');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Set WHATSAPP_BRIDGE_PORT to a valid port.');
     const bridge = await startBridge(whatsAppConfig(process.env), configuredSender(), {
-      dbPath: process.env.WHATSAPP_BRIDGE_DB,
+      dbPath: cloudDbPath(envPath),
       host: process.env.WHATSAPP_BRIDGE_HOST ?? '127.0.0.1',
       port,
     });
@@ -126,11 +158,12 @@ WHATSAPP_WEB_CHATS=
     return;
   }
   if (command === 'status' && args.length === 1) {
-    await withInbox((inbox) => console.log(JSON.stringify(inbox.status(), null, 2)));
+    await withInbox(envPath, { readOnly: true }, (inbox, dbPath) =>
+      console.log(JSON.stringify({ dbPath, ...inbox.status() }, null, 2)));
     return;
   }
   if (command === 'resolve' && args.length === 3 && ['retry', 'dismiss'].includes(action)) {
-    await withInbox((inbox) => {
+    await withInbox(envPath, { mustExist: true }, (inbox) => {
       if (!inbox.resolve(id, action)) throw new Error('Could not find a held notification with that ID.');
     });
     return;
@@ -155,11 +188,17 @@ function configuredSender() {
   });
 }
 
-async function withInbox(run) {
+function cloudDbPath(envPath) {
+  return resolve(envPath ? dirname(resolve(envPath)) : process.cwd(),
+    process.env.WHATSAPP_BRIDGE_DB ?? '.whatsapp-for-agents/events.sqlite');
+}
+
+async function withInbox(envPath, options, run) {
   const { openInbox } = await import('../src/inbox.js');
-  const inbox = openInbox(process.env.WHATSAPP_BRIDGE_DB);
+  const dbPath = cloudDbPath(envPath);
+  const inbox = openInbox(dbPath, options);
   try {
-    return run(inbox);
+    return run(inbox, dbPath);
   } finally {
     inbox.close();
   }

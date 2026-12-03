@@ -558,3 +558,11 @@ test('renderer excludes quoted text from the actual reply body', () => {
   assert.equal(result.chat, group);
   assert.equal(result.messages[0].text, 'Reply fixture');
 });
+
+test('a contact drawer alone does not grant owner trust or an automatic owners-policy reply', () => {
+  const owner = '15550000166@c.us';
+  const config = webConfig({ WHATSAPP_WEB_SCOPE: 'all', WHATSAPP_WEB_OWNERS: '15550000166' });
+  assert.equal(chatAccess(config, owner, 'contact_info').trusted, false);
+  assert.equal(mayReply(config, owner, false, [], 'contact_info'), false);
+  assert.equal(mayReply(config, owner, false, [], 'active_store'), true);
+});
