@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template: keeps a dedicated Chrome running for the WhatsApp Web tab.
+  Replace the /path/to placeholders, then:
+    cp this-file ~/Library/LaunchAgents/com.example.whatsapp-for-agents.chrome.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.whatsapp-for-agents.chrome.plist
+  Chrome needs a logged-in GUI session, so this is a LaunchAgent, not a LaunchDaemon.
+  The debugging port must stay on 127.0.0.1: it controls the whole browser profile.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.whatsapp-for-agents.chrome</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Google Chrome.app/Contents/MacOS/Google Chrome</string>
+    <string>--remote-debugging-port=9222</string>
+    <string>--remote-debugging-address=127.0.0.1</string>
+    <string>--user-data-dir=/path/to/chrome-profile</string>
+    <string>https://web.whatsapp.com/</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/path/to/logs/chrome.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/logs/chrome.err.log</string>
+</dict>
+</plist>

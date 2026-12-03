@@ -248,12 +248,16 @@ agent ──────────────────┘  (runs the CLI o
     delivered twice.
 - **Baseline.** On the first successful attach of a fresh install, every message already in the
   store is recorded as seen without waking, and `baseline_at` is stored. On upgrade from 0.2,
-  `baseline_at` is the upgrade time (§11). So history present at install never wakes the agent.
+  `baseline_at` is the upgrade time (§11), and the migration marks the baseline as owed: the
+  same pass runs once on the first attach (whichever command opened the database first) without
+  moving `baseline_at`. So history present at install never wakes the agent.
 - **What counts as new.** A message is *new*, and may wake the agent, only if both hold:
   1. its canonical id is not already recorded;
   2. its message timestamp is ≥ `baseline_at − 5 min` (clock-skew allowance between phone and host).
 
   Everything else is recorded without waking.
+  - Messages loaded from history (catch-up, `history`) follow the same wake rules, but only wake
+    if newer than `covered_until − overlap`. Messages older than the 30-day retention never wake.
   - Order does **not** decide newness. A late message from a sender who was offline, with an older
     timestamp than messages already seen, still wakes.
   - Older history pulled in by sync or by scrolling up is older than the baseline, or already
@@ -276,8 +280,13 @@ agent ──────────────────┘  (runs the CLI o
   - **Wait for offline delivery to finish (borrowed from whatsmeow).** After a reconnect,
     WhatsApp delivers queued messages in a burst before the client reports it is fully synced.
     Catch-up starts only once WhatsApp Web has left its syncing state (the stream or socket state
-    the probe identifies, §12). If that signal never comes within 5 min, catch-up runs anyway and
-    the pass does not advance `covered_until`.
+    the probe identifies, §12). If that signal never comes within 5 min while the socket stays
+    connected, catch-up runs anyway and the pass does not advance `covered_until`. An unreadable
+    syncing signal counts as synced only while the socket reports `CONNECTED`.
+  - **Never while offline.** While the socket is down (or the tab detached), no coverage pass
+    starts: the catch-up stays owed and starts once the socket is back. A pass that loses the
+    connection is abandoned. Gaps found in a pass are raised as `coverage_gap` only if the
+    connection is still settled when the pass ends, so an outage never leaves false gaps behind.
   - `covered_until` only advances once catch-up has succeeded for every chat, or every remaining
     chat has an open `coverage_gap`.
 - **Prove it live first.** Capture through `add`, type changes and history loading must be shown to
@@ -337,7 +346,11 @@ Consequences:
     it succeeds. Retries survive restarts, because the outbox is in SQLite.
   - Other 4xx responses are not retried automatically: the event is `parked`, visible in `status`,
     and re-sent with `retry`.
-  - Delivery failing for more than 5 min raises the `webhook_failing` fault.
+  - Delivery failing for more than 5 min raises the `webhook_failing` fault. An event parked by a
+    3xx/4xx response counts as failing from the moment it is parked, so a wrong key or URL raises
+    `webhook_failing` 5 min after the oldest such park (detail: `since`, the last HTTP status and
+    the parked count). The next 2xx clears it; earlier parks then stop counting but stay parked for
+    `retry`. Events imported from 0.2 as parked never count. Raising and clearing are logged.
 - **Undelivered events stay readable** through `read`.
 - **`retry EVENT_ID`** re-queues one parked event. **`retry --parked`** re-queues all of them.
 
@@ -349,7 +362,8 @@ The bridge only makes sure text lands exactly where the agent pointed it:
   display name or a search.
 - The id must be technically valid: a direct (`@c.us`, `@lid`) or group (`@g.us`) chat id. For a
   chat not yet in the store, the number must exist on WhatsApp (store lookup). Otherwise the send
-  fails with `invalid_target`.
+  fails with `invalid_target`. Until the probe confirms a number-exists API, a send to a number
+  never chatted with always fails with `invalid_target`.
 - **Never** to `status@broadcast`, channels or newsletters.
 - A LID chat and its linked phone chat count as the same chat when the store links them (keep
   0.2's alias table).
@@ -368,6 +382,8 @@ carry `from.phone` and `from_me`.
     it on a live account; the requirements below apply to either path.
   - `--quote` uses the store's reply-to-message command on the same path. If the probe shows it is
     unavailable, `--quote` fails with `quote_unsupported` and never sends without the quote.
+    Until `doctor --probe` identifies the reply command, the composer path returns
+    `quote_unsupported` for every `--quote`.
 - **Requirements:**
   1. Resolve the target chat by id. Verify the store's chat object id equals the target immediately
      before the send call. For the composer path, verify the open chat id before typing and again
@@ -385,7 +401,8 @@ carry `from.phone` and `from_me`.
   so the bridge cannot record it beforehand. Instead:
   - when a `from_me` message appears in a chat with a `sending` or `unknown` send record whose text
     hash matches, within 2 min of the record, the bridge links that message id to the record and
-    marks it `sent`;
+    marks it `sent`. If more than one record matches, none is linked: an `unknown` send is never
+    marked `sent` on an echo that another send could own;
   - this also runs during catch-up, so a send interrupted by a crash is resolved on restart when
     its message is in the store;
   - if the builder uses a store send action that lets the id be chosen before sending, it may
@@ -467,7 +484,7 @@ Any active fault makes `status` unhealthy.
 - Log SIGINT and SIGTERM, drain in-flight work for up to 10 s, then exit 130 or 143.
 - **The watchdog runs off the main event loop** (for example, a worker thread), because a watchdog on
   a blocked loop cannot rescue itself. If the main loop makes no progress for 90 s, it logs and
-  kills the process (exit 1) so the supervisor restarts it.
+  kills the process with SIGKILL (exit status 137) so the supervisor restarts it.
 - Database errors in the watch loop never crash it. They are logged and retried, with
   `busy_timeout` 5 s. If writes keep failing for more than 60 s, raise `database_error`.
 
