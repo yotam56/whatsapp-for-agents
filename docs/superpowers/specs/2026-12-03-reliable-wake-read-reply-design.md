@@ -248,7 +248,9 @@ agent ──────────────────┘  (runs the CLI o
     delivered twice.
 - **Baseline.** On the first successful attach of a fresh install, every message already in the
   store is recorded as seen without waking, and `baseline_at` is stored. On upgrade from 0.2,
-  `baseline_at` is the upgrade time (§11). So history present at install never wakes the agent.
+  `baseline_at` is the upgrade time (§11), and the migration marks the baseline as owed: the
+  same pass runs once on the first attach (whichever command opened the database first) without
+  moving `baseline_at`. So history present at install never wakes the agent.
 - **What counts as new.** A message is *new*, and may wake the agent, only if both hold:
   1. its canonical id is not already recorded;
   2. its message timestamp is ≥ `baseline_at − 5 min` (clock-skew allowance between phone and host).

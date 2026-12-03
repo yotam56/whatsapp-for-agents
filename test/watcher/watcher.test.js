@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { openDb, getMeta, setMeta } from '../../src/store/db.js';
 import { createSend, getRequest } from '../../src/store/requests.js';
 import { activeFaults, raiseFault } from '../../src/store/faults.js';
@@ -437,4 +441,29 @@ test('at startup a stale send is marked unknown only together with its send_unkn
   assert.equal(getRequest(real, r.id).state, 'sending', 'rolled back with the failed fault insert');
   assert.deepEqual(activeFaults(real), []);
   await w.stop();
+});
+
+test('the first attach after a 0.2 upgrade records the store as seen without waking, then wakes live', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'wfa-upgrade-')), 'web.sqlite');
+  const old = new DatabaseSync(path);
+  old.exec('CREATE TABLE seen (message_id TEXT PRIMARY KEY, chat TEXT NOT NULL)');
+  old.prepare('INSERT INTO seen VALUES (?, ?)').run('1555000@c.us\x1fRECORDED', '1555000@c.us');
+  old.close();
+  const db = openDb(path, { now: BASE }); // a status or doctor run migrates before the watcher starts
+  const clock = fakeClock(BASE + 10 * MIN);
+  const engine = new FakeEngine({ clock });
+  // In the store at first attach, newer than baseline_at - 5 min, never recorded by 0.2.
+  engine.store(message({ id: 'RECORDED', ts: BASE - 3 * MIN }));
+  engine.store(message({ id: 'UNRECORDED', ts: BASE - 2 * MIN }));
+  engine.store(message({ id: 'AFTER_UPGRADE', ts: BASE + 5 * MIN, chat: '1666000@c.us' }));
+  const w = start({ db, clock, engine });
+  await settle();
+  await w.scheduler.advance(60_000);
+  assert.deepEqual(w.fetch.events(), [], 'nothing in the store at first attach wakes');
+  assert.equal(Number(getMeta(db, 'baseline_at')), BASE, 'baseline_at stays the upgrade time');
+  assert.equal(getMeta(db, 'baseline_owed'), null);
+  engine.emit(message({ id: 'LIVE', ts: clock.now() }));
+  assert.deepEqual(w.fetch.events().map(e => e.message.id), ['LIVE']);
+  await w.stop();
+  db.close();
 });

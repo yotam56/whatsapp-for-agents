@@ -158,7 +158,8 @@ export async function runWatcher({
   safeLog({ level: 'info', event: 'watcher_started', pid });
 
   // --- engine state ---
-  let ready = Boolean(guard('baseline check', () => getMeta(db, 'baseline_at')));
+  // Not ready until the baseline has run: on a fresh install, or once after a 0.2 upgrade.
+  let ready = Boolean(guard('baseline check', () => getMeta(db, 'baseline_at') && getMeta(db, 'baseline_owed') === null));
   let buffer = [];
   const buffered = new Set(); // chat id + message id of each held message
   const liveKey = msg => `${msg.chat?.id}\x1f${msg.id}`;

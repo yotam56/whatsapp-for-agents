@@ -234,3 +234,19 @@ test('the fresh-install baseline is not recorded while the socket is down', asyn
   assert.equal(getMeta(t.db, 'baseline_at'), null, 'retried once the socket is back');
   assert.equal(t.engine.calls.listChats.length, 0);
 });
+
+test('an owed upgrade baseline records the store since baseline_at - overlap without moving baseline_at', async () => {
+  const t = watcherCtx({ baseline: BASE - 30 * MIN });
+  setMeta(t.db, 'baseline_owed', '1');
+  t.engine.store(message({ id: 'U1', ts: BASE - 32 * MIN }));
+  t.engine.store(message({ id: 'U2', ts: BASE - 10 * MIN, chat: '1666000@c.us' }));
+  const result = await runBaseline(t.ctx, t.engine);
+  assert.deepEqual(result, { ok: true, ran: true });
+  assert.equal(t.engine.calls.listChats[0], BASE - 30 * MIN - OVERLAP_MS);
+  assert.equal(t.db.prepare('SELECT count(*) AS n FROM messages').get().n, 2);
+  assert.equal(t.fetch.calls.length, 0);
+  assert.equal(Number(getMeta(t.db, 'baseline_at')), BASE - 30 * MIN);
+  assert.equal(getMeta(t.db, 'baseline_owed'), null);
+  assert.equal(Number(getMeta(t.db, 'covered_until')), BASE);
+  assert.equal((await runBaseline(t.ctx, t.engine)).ran, false, 'runs once');
+});

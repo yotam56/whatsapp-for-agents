@@ -57,6 +57,7 @@ for (const pr13 of [false, true]) {
     const db = openDb(path, { now: NOW });
     assert.equal(getMeta(db, 'schema_version'), '3');
     assert.equal(Number(getMeta(db, 'baseline_at')), NOW);
+    assert.equal(getMeta(db, 'baseline_owed'), '1', 'the first attach still records the store as seen');
 
     const legacy = db.prepare("SELECT key FROM messages WHERE state = 'legacy' ORDER BY key").all().map(r => r.key);
     assert.deepEqual(legacy, ['1@c.us\x1fAAA', '2@c.us\x1fBBB', '3@c.us\x1fCCC']);

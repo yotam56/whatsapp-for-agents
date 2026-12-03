@@ -48,6 +48,9 @@ export function migrateFrom02(db, now) {
           Number.isFinite(received) ? received : now);
       }
     }
+    // Upgrade time: older messages never wake. The first attach still owes a baseline pass that
+    // records what WhatsApp Web holds as seen (spec 11), without moving baseline_at.
     setMeta(db, 'baseline_at', now);
+    setMeta(db, 'baseline_owed', '1');
   });
 }
