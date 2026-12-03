@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb, getMeta, setMeta } from '../../src/store/db.js';
 import { createSend, getRequest } from '../../src/store/requests.js';
-import { activeFaults } from '../../src/store/faults.js';
+import { activeFaults, raiseFault } from '../../src/store/faults.js';
 import { runWatcher } from '../../src/watcher/watcher.js';
 import { fakeClock, fakeScheduler, settle } from '../helpers/clock.js';
 import { FakeEngine, message } from '../helpers/fake-engine.js';
@@ -400,5 +400,17 @@ test('a parked delivery raises webhook_failing after 5 min and the watcher logs 
   assert.ok(activeFaults(w.db).some(f => f.code === 'webhook_failing'));
   assert.ok(logs.some(l => l.event === 'fault' && l.code === 'webhook_failing' && l.last_status === 401));
   assert.equal(JSON.stringify(logs).includes(CONFIG.webhookKey), false);
+  await w.stop();
+});
+
+test('a database_error left open by a previous run clears after the first healthy heartbeat', async () => {
+  const db = openDb(':memory:');
+  raiseFault(db, 'database_error', '', { since: BASE - 2 * MIN }, BASE - MIN);
+  const logs = [];
+  const w = start({ db, logs });
+  await settle();
+  await w.scheduler.advance(2000);
+  assert.deepEqual(activeFaults(db).filter(f => f.code === 'database_error'), []);
+  assert.ok(logs.some(l => l.event === 'recovered' && l.code === 'database_error'));
   await w.stop();
 });

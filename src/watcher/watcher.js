@@ -11,7 +11,7 @@ import {
 } from '../constants.js';
 import { createDispatcher } from '../delivery/dispatcher.js';
 import { getMeta, setMeta, withTx } from '../store/db.js';
-import { clearFault, raiseFault } from '../store/faults.js';
+import { activeFaults, clearFault, raiseFault } from '../store/faults.js';
 import { getRequest, markStaleSendingUnknown } from '../store/requests.js';
 import { processRequests } from './actions.js';
 import { HEALTH_CODES, connectionSettled, connectionUp, deriveFaults, deriveSession, publishFaults, syncHealthFaults } from './health.js';
@@ -118,6 +118,9 @@ export async function runWatcher({
   const guardAsync = async (step, fn) => {
     try { return await fn(); } catch (error) { noteError(step, error); return undefined; }
   };
+  // A database_error left open by a previous run is ours to clear on the first healthy heartbeat.
+  dbFaultRaised = Boolean(guard('database fault', () => activeFaults(db).some(f => f.code === 'database_error')));
+  dbFaultLogged = dbFaultRaised;
 
   // Sleeps used by catch-up's sync wait; all are woken at shutdown so nothing lingers.
   const sleepers = new Set();
