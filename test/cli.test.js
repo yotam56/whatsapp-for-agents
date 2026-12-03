@@ -53,8 +53,9 @@ test('removed 0.2 commands are usage errors', () => {
 });
 
 test('the bin shebang stops Node from intercepting --env-file', () => {
-  assert.equal(readFileSync(BIN, 'utf8').split('\n')[0], '#!/usr/bin/env -S node --');
-  assert.ok(statSync(BIN).mode & 0o100);
+  assert.equal(readFileSync(BIN, 'utf8').split(/\r?\n/)[0], '#!/usr/bin/env -S node --');
+  // Windows has no POSIX exec bit.
+  if (process.platform !== 'win32') assert.ok(statSync(BIN).mode & 0o100);
 });
 
 test('a missing --env-file is config_invalid JSON from a real spawn (both forms)', () => {
