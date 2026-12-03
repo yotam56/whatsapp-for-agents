@@ -119,6 +119,29 @@ export function webStatus(db) {
   });
 }
 
+function socketStatus(db) {
+  const saved = db.prepare("SELECT value FROM web_runtime WHERE key = 'socketHealth'").get();
+  return saved ? JSON.parse(saved.value) : { socketState: 'UNKNOWN', socketStalled: false,
+    socketReconnect: null, lastResumeAt: null, resumeCount: 0 };
+}
+
+export function recordSocketHealth(db, observations) {
+  const states = observations.filter(Boolean);
+  const worst = states.find(item => item.stalled) ??
+    states.find(item => !['CONNECTED', 'UNKNOWN'].includes(item.socketState)) ??
+    states.find(item => item.socketState === 'CONNECTED');
+  const previous = socketStatus(db);
+  const attempts = states.flatMap(item => item.attemptAt ? [item.attemptAt] : []).sort();
+  const status = {
+    socketState: worst?.socketState ?? 'UNKNOWN',
+    socketStalled: !!worst?.stalled,
+    socketReconnect: worst?.reconnect ?? null,
+    lastResumeAt: attempts.at(-1) ?? previous.lastResumeAt,
+    resumeCount: previous.resumeCount + attempts.length,
+  };
+  if (JSON.stringify(status) !== JSON.stringify(previous)) setRuntime(db, 'socketHealth', JSON.stringify(status));
+}
+
 export function recordSnapshot(db, snapshot, now = new Date(), options = {}) {
   if (snapshot.contactAlias && !rememberContactAlias(db, snapshot)) return false;
   if (options.candidate && snapshot.messages.length === 0) return false;
@@ -348,14 +371,24 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
         while (!stopping) {
           lastProgress = Date.now();
           setRuntime(db, 'heartbeat', new Date(lastProgress).toISOString());
+          const observations = [];
+          let pageCount;
+          const watchPage = (target, work) => withPage(target, async (page) => {
+            observations.push(await page.socketHealth().catch(() => null));
+            return work(page);
+          }, { activate: true }).catch(error => {
+            observations.push(null);
+            throw error;
+          });
           try {
             wake();
             const pages = await targets(port);
+            pageCount = pages.length;
             if (config.scope === 'all') {
               if (pages.length !== 1) {
                 faultEvent(pages.length ? 'multiple_whatsapp_tabs' : 'no_whatsapp_tab');
               } else {
-                const completed = await withBrowserLock(db, () => withPage(pages[0], async (page) => {
+                const completed = await withBrowserLock(db, () => watchPage(pages[0], async (page) => {
                   const result = await scanAll(db, page, allowed);
                   if (result) faultEvent(result);
                   else clearFault();
@@ -363,7 +396,7 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
                 if (completed) wake();
               }
             } else {
-              const scans = await Promise.allSettled(pages.map(target => withPage(target, async (page) => {
+              const scans = await Promise.allSettled(pages.map(target => watchPage(target, async (page) => {
                 const snapshot = await page.snapshot();
                 if (!snapshot?.chat || !rememberContactAlias(db, snapshot) || !allowed(snapshot.chat)) return null;
                 recordSnapshot(db, snapshot);
@@ -378,6 +411,10 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
             }
           } catch {
             faultEvent('chrome_or_scan_unavailable');
+          } finally {
+            if (observations.length || !pageCount || (config.scope === 'all' && pageCount !== 1)) {
+              recordSocketHealth(db, observations);
+            }
           }
           await delay(750);
         }
@@ -391,8 +428,10 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
     }
     if (command === 'web-status') {
       const events = webStatus(db);
+      const socket = socketStatus(db);
       if (config.scope === 'all') {
         const runtime = Object.fromEntries(db.prepare('SELECT key, value FROM web_runtime').all().map(({ key, value }) => [key, value]));
+        delete runtime.socketHealth;
         const chats = db.prepare(`
           SELECT chat, id AS last_event, delivery, reply
           FROM web_events WHERE seq IN (SELECT MAX(seq) FROM web_events GROUP BY chat)
@@ -402,11 +441,11 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
         const parkedCandidates = db.prepare('SELECT count(*) AS total FROM web_candidates WHERE attempts >= 6').get().total;
         const contactAliases = db.prepare('SELECT lid, pn, source FROM web_contact_aliases ORDER BY rowid DESC LIMIT 20')
           .all().map(maskedAlias);
-        console.log(JSON.stringify({ scope: config.scope, owners: [...config.owners].map(mask), replyPolicy: config.replyPolicy, runtime,
+        console.log(JSON.stringify({ scope: config.scope, ...socket, owners: [...config.owners].map(mask), replyPolicy: config.replyPolicy, runtime,
           pendingCandidates, parkedCandidates, chats: chats.map(item => ({ ...item, chat: mask(item.chat) })),
           contactAliases, events }, null, 2));
       } else {
-        console.log(JSON.stringify(events, null, 2));
+        console.log(JSON.stringify({ scope: config.scope, ...socket, events }, null, 2));
       }
       return;
     }
