@@ -4,12 +4,74 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const site = 'https://web.whatsapp.com';
 export class ChatVerificationError extends Error {}
-export function readPage(contactAction = null, options = {}) {
+
+export function readActiveStore(readMessages = true) {
+  const jid = value => {
+    const id = typeof value === 'string' ? value : value?._serialized;
+    return /^[a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us)$/i.test(id ?? '')
+      ? id.replace(/@s\.whatsapp\.net$/i, '@c.us') : null;
+  };
+  const chats = new Map();
+  let exposed = false;
+  for (const collection of new Set([window.Store?.Chat, window.WAWebChatCollection])) {
+    for (const method of ['getActive', 'getActiveChat']) {
+      if (typeof collection?.[method] !== 'function') continue;
+      exposed = true;
+      try {
+        const active = collection[method]();
+        const id = jid(active?.id);
+        if (id) chats.set(id, active);
+      } catch {
+        // A missing or incompatible model is not identity evidence.
+      }
+    }
+  }
+  if (chats.size !== 1) return { exposed, chat: null, messages: [], conflict: chats.size > 1 };
+  const [[chat, active]] = chats;
+  let models = [];
+  if (readMessages) {
+    try {
+      const loaded = active.msgs?.models ?? active.msgs?.getModelsArray?.();
+      if (Array.isArray(loaded)) models = loaded.slice(-100);
+    } catch {
+      // Keep identity evidence even if the exposed message collection is incompatible.
+    }
+  }
+  const messages = models.flatMap(model => {
+    const key = model?.id;
+    const id = key?.id;
+    const outgoing = key?.fromMe;
+    if (jid(key?.remote) !== chat || typeof outgoing !== 'boolean' || !/^[a-z0-9_.:@-]+$/i.test(id ?? '')) return [];
+    const text = typeof model.body === 'string' && model.type === 'chat' ? model.body : null;
+    const mediaType = ['image', 'video', 'audio', 'document', 'ptt'].includes(model.type) ? model.type : null;
+    return [{ id, chat, outgoing, text, senderId: chat.endsWith('@g.us') ? jid(key.participant ?? model.author) : outgoing ? null : chat,
+      senderName: null, timestamp: Number.isFinite(model.t) && model.t > 0 && model.t < 253402300800
+        ? new Date(model.t * 1000).toISOString() : null, mediaType,
+      caption: mediaType && typeof model.caption === 'string' ? model.caption : null }];
+  });
+  return { exposed, chat, messages, conflict: false };
+}
+
+export function readPage(contactAction = null, options = {}, readStore = () => ({})) {
   if (location.origin !== 'https://web.whatsapp.com') return null;
-  const main = document.querySelector('#main');
-  if (!main) return null;
-  const header = main.querySelector('header');
+  const navigationHint = new URLSearchParams(location.search ?? '').has('phone') || !!location.hash;
   const selectedRow = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
+  const navigation = window.__waBridgeRowNavigation;
+  const main = document.querySelector('#main') ??
+    document.querySelector('[data-testid="conversation-panel-wrapper"], [data-testid="conversation-panel"]');
+  if (!main) {
+    if (contactAction) return false;
+    const store = readStore();
+    return { idFormat: 'none', renderedBubbles: 0, storeAvailable: !!store.exposed, navigationHint,
+      navigationConfirmed: false,
+      identityEvidence: { activeStore: !!store.chat }, identitySource: store.chat ? 'active_store' : null,
+      messageSource: store.messages?.length ? 'active_store' : null, chat: store.chat, messages: store.messages ?? [] };
+  }
+  const header = main.querySelector('header');
+  const idAttributes = ['data-id', 'data-message-id', 'data-msg-id'];
+  const bubbleSelector = '.message-in, .message-out, [data-testid="msg-container"]';
+  const messageSelector = '[data-id], [data-message-id], [data-msg-id], .message-in[id], .message-out[id], [data-testid="msg-container"][id]';
+  const nodeId = node => idAttributes.map(field => node?.getAttribute(field)).find(Boolean) || node?.getAttribute('id');
   const evidence = element => [element?.getAttribute('data-chat-id'), element?.getAttribute('data-jid'),
     element?.getAttribute('data-group-id')].filter(value => /^[a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us)$/i.test(value || ''));
   const phone = value => {
@@ -28,7 +90,7 @@ export function readPage(contactAction = null, options = {}) {
   const opened = window.__waBridgeDrawer;
   const contactDrawer = opened?.header === header && opened?.main === main &&
     opened?.anchor?.isConnected && main.contains(opened.anchor) &&
-    opened.anchor.getAttribute('data-id') === opened.anchorId && opened.headerText === header?.innerText &&
+    nodeId(opened.anchor) === opened.anchorId && opened.headerText === header?.innerText &&
     (!opened.selectedRow || opened.selectedRow === selectedRow) ? drawer : null;
   const phones = source => {
     if (!source) return [];
@@ -44,14 +106,15 @@ export function readPage(contactAction = null, options = {}) {
     return numbers.filter(Boolean);
   };
   if (contactAction === 'open') {
-    if (drawer || !header || !main.querySelector('[data-id]')) return false;
+    if (drawer || !header) return false;
     const control = header.querySelector('[data-testid="conversation-info-header"], [data-testid="conversation-header-title"], [data-testid="conversation-header"] [role="button"]') ||
       header.querySelector('[data-testid="conversation-info-header-chat-title"], [aria-label="Contact info"], [aria-label="Group info"], span[title]');
     if (!control) return false;
     const opener = control.closest('button,[role="button"]') ?? control;
     if (!header.contains(opener)) return false;
-    const anchor = Array.from(main.querySelectorAll('[data-id]')).at(-1);
-    window.__waBridgeDrawer = { header, main, headerText: header.innerText, selectedRow, anchor, anchorId: anchor.getAttribute('data-id') };
+    const anchor = Array.from(main.querySelectorAll(messageSelector)).at(-1) ??
+      main.querySelector(bubbleSelector) ?? header;
+    window.__waBridgeDrawer = { header, main, headerText: header.innerText, selectedRow, anchor, anchorId: nodeId(anchor) };
     opener.click();
     return true;
   }
@@ -65,15 +128,16 @@ export function readPage(contactAction = null, options = {}) {
     return true;
   }
   const normalize = id => id.replace(/@s\.whatsapp\.net$/i, '@c.us');
-  const messages = Array.from(main.querySelectorAll('[data-id]')).slice(-100).flatMap(node => {
-    const id = node.getAttribute('data-id');
+  const messages = Array.from(main.querySelectorAll(messageSelector)).slice(-100).flatMap(node => {
+    const id = nodeId(node);
     const parts = /^(true|false)_([a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us))_(.+)$/i.exec(id);
     if (!/^[a-z0-9_.:@-]+$/i.test(id || '')) return [];
-    const bubble = node.closest('.message-in,.message-out') || node.querySelector('.message-in,.message-out');
+    const bubble = node.closest('.message-in,.message-out') || node.querySelector('.message-in,.message-out') ||
+      (node.querySelector('[data-testid="msg-container"]') ? node : null);
     if (!bubble) return [];
-    const outgoing = bubble.classList.contains('message-out');
-    if (parts && outgoing !== (parts[1] === 'true')) return [];
-    const text = bubble.querySelector('.selectable-text.copyable-text,.selectable-text')?.innerText;
+    const outgoing = bubble.classList.contains('message-out') ? true : bubble.classList.contains('message-in') ? false : null;
+    if (outgoing === null || (parts && outgoing !== (parts[1] === 'true'))) return [];
+    const text = bubble.querySelector('.selectable-text.copyable-text,.selectable-text,[data-testid="msg-text"]')?.innerText;
     const declaredSender = node.getAttribute('data-sender-jid') || bubble.getAttribute('data-sender-jid');
     const actor = parts?.[3].split('_').at(-1);
     const author = bubble.querySelector('[data-testid="message-author"], [data-testid="author"]');
@@ -98,32 +162,56 @@ export function readPage(contactAction = null, options = {}) {
   const bubbleChats = distinct(messages.map(message => message.chat).filter(Boolean));
   const idFormat = messages.length === 0 ? 'none' : messages.every(message => message.chat) ? 'prefixed'
     : messages.some(message => message.chat) ? 'mixed' : 'bare';
-  const structure = { idFormat, contactOpen: !!drawer };
-  if (groupDrawer && !groups.length && !bubbleChats.some(id => id.endsWith('@g.us'))) return structure;
+  const store = readStore(!messages.length);
+  const selectedNavigation = !!navigation && !!selectedRow &&
+    selectedRow.closest('[role="row"], [data-testid="cell-frame-container"]') === navigation.row;
+  const viewChanged = !!navigation &&
+    (main !== navigation.main || (!!navigation.header &&
+      (header !== navigation.header || header?.innerText !== navigation.headerText) &&
+      !!navigation.anchor && !navigation.anchor.isConnected));
+  const structure = { idFormat, contactOpen: !!drawer, renderedBubbles: main.querySelectorAll(bubbleSelector).length,
+    renderedMessageIds: messages.length,
+    navigationConfirmed: viewChanged && (!selectedRow || selectedNavigation),
+    storeAvailable: !!store.exposed, navigationHint,
+    identityEvidence: { contactInfo: !!(evidence(contactDrawer).length ||
+      (!groupDrawer && directDrawer && phones(contactDrawer).length)), header: !!(phones(header).length || evidence(header).length),
+      renderedMessageId: bubbleChats.length === 1, activeStore: !!store.chat }, identitySource: null };
+  if (groupDrawer && !groups.length && !bubbleChats.some(id => id.endsWith('@g.us')) && !store.chat?.endsWith('@g.us')) return structure;
   if (groups.length > 1 || directPhones.length > 1 || bubbleChats.length > 1 ||
     (groups.length && directPhones.length)) return structure;
   const remembered = window.__waBridgeVerifiedChat;
   const anchorStillPresent = remembered?.header === header && remembered?.main === main &&
     remembered?.anchor?.isConnected && main.contains(remembered.anchor) &&
-    remembered.anchor.getAttribute('data-id') === remembered.anchorId &&
+    nodeId(remembered.anchor) === remembered.anchorId &&
     (!remembered.selectedRow || remembered.selectedRow === selectedRow) &&
     remembered?.headerText === header?.innerText;
   const sessionChat = anchorStillPresent ? remembered.chat : null;
-  const chat = groups[0] ?? directPhones[0] ?? headerIds[0] ?? bubbleChats[0] ??
-    (options.fresh ? null : sessionChat);
+  structure.lastVerifiedSource = anchorStillPresent ? remembered.identitySource ?? null : null;
+  const structured = groups[0] ?? directPhones[0] ?? headerIds[0];
+  const chat = structured ?? bubbleChats[0] ?? store.chat ?? (options.fresh ? null : sessionChat);
   const conflicting = bubbleChats.some(id => id !== chat && !(id.endsWith('@lid') && chat?.endsWith('@c.us'))) ||
-    headerIds.some(id => id !== chat && !(id.endsWith('@lid') && chat?.endsWith('@c.us')));
-  if (!chat || conflicting) return structure;
+    headerIds.some(id => id !== chat && !(id.endsWith('@lid') && chat?.endsWith('@c.us'))) ||
+    (store.chat && store.chat !== chat && !(store.chat.endsWith('@lid') && chat?.endsWith('@c.us')));
+  if (!chat || conflicting || store.conflict) return structure;
+  const identitySource = structured
+    ? evidence(header).map(normalize).includes(chat) || phones(header).includes(chat) ? 'header' : 'contact_info'
+    : bubbleChats[0] ? 'renderer_id' : store.chat ? 'active_store' : 'verified_view';
+  const fromStore = !messages.length && (store.chat === chat ||
+    (structured === chat && store.chat?.endsWith('@lid') && chat.endsWith('@c.us'))) && store.messages.length > 0;
   const marker = options.token ?? (anchorStillPresent && remembered.chat === chat ? remembered.token : null);
-  if (options.token && header && messages.length && !options.readOnly) {
+  const viewAnchor = messages.at(-1)?.node ?? (fromStore ? header : null);
+  if (options.token && header && viewAnchor && !options.readOnly) {
     window.__waBridgeVerifiedChat = {
-      chat, header, main, selectedRow, anchor: messages.at(-1).node, headerText: header.innerText, token: options.token,
-      anchorId: messages.at(-1).id,
+      chat, header, main, selectedRow, anchor: viewAnchor, headerText: header.innerText, token: options.token,
+      anchorId: nodeId(viewAnchor), identitySource, storeChat: fromStore || identitySource === 'active_store' ? store.chat : null,
     };
   }
   return {
-    ...structure, chat, token: marker,
-    messages: messages.map(({ node, ...message }) => ({
+    ...structure, chat, token: marker, identitySource,
+    messageSource: fromStore ? 'active_store' : messages.length ? 'renderer' : null,
+    messages: fromStore ? store.messages.map(message => ({
+      ...message, chat, senderId: !message.outgoing && !chat.endsWith('@g.us') ? chat : message.senderId,
+    })) : messages.map(({ node, ...message }) => ({
       ...message, chat,
       senderId: !message.outgoing && !chat.endsWith('@g.us') ? chat : message.senderId,
     })),
@@ -162,10 +250,12 @@ function readChatList(chatToOpen = null) {
     if (!identity && !titleText) continue;
     const id = identity ?? `hint:${titleText}`;
     let unread = 0;
-    for (const label of element.querySelectorAll('[aria-label]')) {
+    for (const label of [element, ...element.querySelectorAll('[aria-label]')]) {
       const value = label.getAttribute('aria-label');
       if (/unread|שלא נקרא/i.test(value || '')) unread = Math.max(unread, Number(value.match(/\d+/)?.[0] ?? 1));
     }
+    const badge = element.querySelector('[data-testid="icon-unread-count"], [data-testid="unread-count"]');
+    if (badge) unread = Math.max(unread, Number(badge.innerText?.match(/\d+/)?.[0] ?? 1));
     if (entries.has(id)) { entries.set(id, null); continue; }
     entries.set(id, { element, row: {
       id, chat: identity ?? null, title: titleText,
@@ -180,7 +270,7 @@ function readChatList(chatToOpen = null) {
     const match = entries.get(chatToOpen);
     if (!match) return false;
     const row = match.element.querySelector('[role="gridcell"], [data-testid="cell-frame-container"]') ?? match.element;
-    if (readChatList.beforeClick) readChatList.beforeClick();
+    if (readChatList.beforeClick) readChatList.beforeClick(match.element);
     row.click();
     return true;
   }
@@ -247,15 +337,25 @@ export async function withPage(target, work) {
       });
     }
     const evaluate = async (expression) => (await call('Runtime.evaluate', { expression, returnByValue: true })).result.value;
-    const dom = (action, options) => evaluate(`(${readPage.toString()})(${JSON.stringify(action)}, ${JSON.stringify(options)})`);
+    const dom = (action, options) => evaluate(`(${readPage.toString()})(${JSON.stringify(action)}, ${JSON.stringify(options)}, ${readActiveStore.toString()})`);
     const chatList = (chat = null) => evaluate(`(() => {
       const scan = ${readChatList.toString()};
-      scan.beforeClick = () => { delete window.__waBridgeVerifiedChat; delete window.__waBridgeDrawer; };
+      scan.beforeClick = (row) => {
+        const main = document.querySelector('#main, [data-testid="conversation-panel-wrapper"], [data-testid="conversation-panel"]');
+        const header = main?.querySelector('header');
+        window.__waBridgeRowNavigation = {
+          row, main, header, headerText: header?.innerText,
+          anchor: main?.querySelector('.message-in, .message-out, [data-testid="msg-container"]'),
+          selectedRow: document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]'),
+        };
+        delete window.__waBridgeVerifiedChat;
+        delete window.__waBridgeDrawer;
+      };
       return scan(${JSON.stringify(chat)});
     })()`);
     async function snapshot({ fresh = false, readOnly = false } = {}) {
       const initial = await dom(null, { fresh, readOnly, token: fresh && !readOnly ? randomUUID() : undefined });
-      if (readOnly || !initial || initial.chat || initial.idFormat === 'none' || initial.contactOpen) return initial;
+      if (readOnly || !initial || initial.chat || initial.contactOpen) return initial;
       if (!await dom('open')) return initial;
       try {
         const deadline = performance.now() + 1200;
@@ -289,37 +389,44 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
   const previous = new Set(before.messages.map(message => message.id));
   const inspect = (action) => `(() => {
     if (location.origin !== 'https://web.whatsapp.com') return null;
-    const main = document.querySelector('#main');
+    const main = document.querySelector('#main') ??
+      document.querySelector('[data-testid="conversation-panel-wrapper"], [data-testid="conversation-panel"]');
     if (!main) return null;
     const header = main.querySelector('header');
     const headerChat = header?.getAttribute('data-chat-id') || header?.getAttribute('data-jid');
     if (headerChat && headerChat.replace(/@s\\.whatsapp\\.net$/i, '@c.us') !== ${JSON.stringify(incoming.chat)} &&
       !(headerChat.endsWith('@lid') && ${JSON.stringify(incoming.chat.endsWith('@c.us'))})) return null;
     const token = ${JSON.stringify(before.token ?? null)};
+    const nodeId = node => node?.getAttribute('data-id') || node?.getAttribute('data-message-id') ||
+      node?.getAttribute('data-msg-id') || node?.getAttribute('id');
     if (token) {
       const verified = window.__waBridgeVerifiedChat;
       const selectedRow = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
       if (verified?.token !== token || verified.header !== header || verified.main !== main ||
         !verified.anchor?.isConnected || !main.contains(verified.anchor) ||
-        verified.anchor.getAttribute('data-id') !== verified.anchorId ||
+        nodeId(verified.anchor) !== verified.anchorId ||
         (verified.selectedRow && verified.selectedRow !== selectedRow) ||
         verified.headerText !== header?.innerText || verified.chat !== ${JSON.stringify(incoming.chat)}) return null;
     }
-    const message = Array.from(main.querySelectorAll('[data-id]')).find(node =>
-      node.getAttribute('data-id') === ${expected} && (node.closest('.message-in') || node.querySelector('.message-in')));
+    const message = Array.from(main.querySelectorAll('[data-id], [data-message-id], [data-msg-id], .message-in[id]')).find(node =>
+      nodeId(node) === ${expected} && (node.closest('.message-in') || node.querySelector('.message-in')));
+    const storeChat = window.__waBridgeVerifiedChat?.storeChat;
+    const store = storeChat && (${readActiveStore.toString()})();
+    if (storeChat && store.chat !== storeChat) return null;
+    const storeMessage = store && store.chat === storeChat && store.messages.some(message => message.id === ${expected} && !message.outgoing);
     const composer = main.querySelector('footer [contenteditable="true"][role="textbox"]');
-    if (!message || !composer) return null;
+    if ((!message && !storeMessage) || !composer) return null;
     ${action}
   })()`;
   const inserted = await page.evaluate(inspect(`
     if (Date.now() >= ${deadline} || composer.innerText.trim()) return false;
     composer.focus();
-    if (document.activeElement !== composer || !composer.isConnected || !message.isConnected) return false;
+    if (document.activeElement !== composer || !composer.isConnected || (message && !message.isConnected)) return false;
     return document.execCommand('insertText', false, ${JSON.stringify(text)});
   `));
   if (inserted === null) throw new ChatVerificationError('Chat verification expired before typing.');
   if (!inserted) throw new Error('The correct chat and an empty composer are required.');
-  if (before.idFormat === 'bare' || before.idFormat === 'mixed') {
+  if (before.idFormat === 'bare' || before.idFormat === 'mixed' || before.messageSource === 'active_store') {
     before = await page.snapshot({ fresh: true });
     if (before?.chat !== incoming.chat || !before.token) throw new ChatVerificationError('Chat identity changed before sending.');
   }
@@ -338,6 +445,7 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
     await new Promise(resolve => setTimeout(resolve, 250));
     const latest = await page.snapshot();
     if (latest?.chat !== incoming.chat) break;
+    if (before.messageSource && latest.messageSource !== before.messageSource) continue;
     if (latest.messages.some(message => message.outgoing && !previous.has(message.id) && message.text === text)) return 'sent';
   }
   return 'unknown';

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { chatAccess, chatCandidates, mayReply, recordFault, webConfig } from '../src/web-scope.js';
+import { acknowledgeRow, chatAccess, chatCandidates, mayReply, recordFault, webConfig } from '../src/web-scope.js';
 import { claimDelivery, openWebInbox, scanAll } from '../src/web.js';
 
 const direct = '15550000001@c.us';
@@ -87,7 +87,7 @@ test('a mismatched candidate never contributes message data or changes the basel
   };
   await scanAll(db, page, () => true);
   rows = [row(direct, 'existing'), row(group, 'new', 1)];
-  assert.equal(await scanAll(db, page, () => true), 'chat_identity_mismatch');
+  assert.equal(await scanAll(db, page, () => true), 'candidate_chat_unverified');
   assert.equal(db.prepare('SELECT COUNT(*) count FROM web_events').get().count, 0);
   assert.equal(db.prepare('SELECT chat FROM web_candidates').get().chat, group);
   assert.deepEqual(chatCandidates(db, rows), []);
@@ -162,7 +162,7 @@ test('anonymous rows resolve to independently verified chats, and identical bare
       current = hint === ownerHint ? direct : other;
       return true;
     },
-    snapshot: async () => ({ chat: current, messages: history.get(current) }),
+    snapshot: async () => ({ chat: current, messages: history.get(current), navigationConfirmed: current === other }),
   };
   await scanAll(db, page, () => true);
   history.get(direct).push(bubble(direct, '3ASHARED', 'first'));
@@ -176,4 +176,66 @@ test('anonymous rows resolve to independently verified chats, and identical bare
   assert.notEqual(events[0].id, events[1].id);
   assert.equal(events[0].message_id, events[1].message_id);
   assert.equal(chatAccess(webConfig({ WHATSAPP_WEB_OWNERS: '15550000001' }), events[1].chat).trusted, false);
+});
+
+test('an unverified starting view and a failed candidate do not stop other chats', async (t) => {
+  const db = openWebInbox(':memory:');
+  t.after(() => db.close());
+  const starting = 'hint:Starting view';
+  const unknown = 'hint:Unverified target';
+  const valid = 'hint:Reachable target';
+  let current = starting;
+  let rows = [{ ...row(starting, 'baseline'), active: true }, row(unknown, 'baseline'), row(valid, 'baseline')];
+  const page = {
+    chatList: async (hint) => {
+      if (!hint) return { rows, rowCount: rows.length };
+      current = hint;
+      return true;
+    },
+    snapshot: async () => current === valid
+      ? { chat: direct, navigationConfirmed: true, messages: [bubble(direct, '3AREACHABLE', 'new')] }
+      : { idFormat: 'none', chat: null, messages: [] },
+  };
+  await scanAll(db, page, () => true);
+  rows = [rows[0], row(unknown, 'first unread', 1), row(valid, 'second unread', 1)];
+  await scanAll(db, page, () => true);
+  assert.equal(current, starting);
+  assert.equal(db.prepare('SELECT chat FROM web_events').get().chat, direct);
+  assert.equal(db.prepare('SELECT chat FROM web_candidates').get().chat, unknown);
+});
+
+test('a late proof for the old chat does not resolve a row click that did not navigate', async (t) => {
+  const db = openWebInbox(':memory:');
+  t.after(() => db.close());
+  let rows = [{ ...row('hint:Starting', 'baseline'), active: true }, row('hint:Did not open', 'baseline')];
+  let clicked = false;
+  const page = {
+    chatList: async hint => {
+      if (!hint) return { rows, rowCount: rows.length };
+      clicked = true;
+      return true;
+    },
+    snapshot: async () => clicked
+      ? { chat: direct, navigationConfirmed: false, messages: [bubble(direct, '3AOLD', 'old')] }
+      : { chat: null, messages: [] },
+  };
+  await scanAll(db, page, () => true);
+  rows = [rows[0], row('hint:Did not open', 'new', 1)];
+  await scanAll(db, page, () => true);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM web_events').get().count, 0);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM web_candidates').get().count, 1);
+});
+
+test('unverified rows pause after repeated failure and new activity makes them eligible again', (t) => {
+  const db = openWebInbox(':memory:');
+  t.after(() => db.close());
+  const hint = 'hint:Fixture';
+  chatCandidates(db, [row(hint, 'baseline')]);
+  const changed = row(hint, 'changed', 1);
+  assert.equal(chatCandidates(db, [changed]).length, 1);
+  for (let i = 0; i < 6; i++) acknowledgeRow(db, changed, false);
+  db.exec('UPDATE web_candidates SET retry_at = 0');
+  assert.equal(chatCandidates(db, [changed]).length, 0);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM web_candidates').get().count, 1);
+  assert.equal(chatCandidates(db, [row(hint, 'new activity', 2)]).length, 1);
 });
