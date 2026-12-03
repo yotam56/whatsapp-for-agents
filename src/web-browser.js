@@ -5,34 +5,93 @@ import { setTimeout as delay } from 'node:timers/promises';
 const site = 'https://web.whatsapp.com';
 export class ChatVerificationError extends Error {}
 
-export function readActiveStore(readMessages = true) {
+export function readActiveStore(readMessages = true, readUnread = false) {
   const jid = value => {
-    const id = typeof value === 'string' ? value : value?._serialized;
+    const id = typeof value === 'string' ? value : value?._serialized || value?.$1;
     return /^[a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us)$/i.test(id ?? '')
       ? id.replace(/@s\.whatsapp\.net$/i, '@c.us') : null;
   };
-  const chats = new Map();
-  let exposed = false;
-  for (const collection of new Set([window.Store?.Chat, window.WAWebChatCollection])) {
-    for (const method of ['getActive', 'getActiveChat']) {
-      if (typeof collection?.[method] !== 'function') continue;
-      exposed = true;
-      try {
-        const active = collection[method]();
-        const id = jid(active?.id);
-        if (id) chats.set(id, active);
-      } catch {
-        // A missing or incompatible model is not identity evidence.
-      }
+  const modelsOf = collection => {
+    const models = collection?.getModelsArray?.() ?? collection?.models;
+    return Array.isArray(models) ? models : null;
+  };
+  const loaderPaths = {};
+  let named;
+  if (typeof window.require !== 'function') {
+    loaderPaths['require.WAWebCollections'] = 'unavailable';
+  } else {
+    try {
+      named = window.require('WAWebCollections');
+    } catch {
+      loaderPaths['require.WAWebCollections'] = 'failed';
     }
   }
-  if (chats.size !== 1) return { exposed, chat: null, messages: [], conflict: chats.size > 1 };
-  const [[chat, active]] = chats;
+  const namedPath = 'require.WAWebCollections';
+  const chats = new Map();
+  const unread = new Map();
+  let unreadSource = null;
+  let unresolvedUnread = 0;
+  for (const [source, collection] of [
+    [namedPath, named?.Chat ?? named?.WAWebChatCollection],
+    ['window.Store.Chat', window.Store?.Chat],
+    ['window.WAWebChatCollection', window.WAWebChatCollection],
+  ]) {
+    if (loaderPaths[source]) continue;
+    const methods = ['getActive', 'getActiveChat'].filter(method => typeof collection?.[method] === 'function');
+    const canList = typeof collection?.getModelsArray === 'function' || Array.isArray(collection?.models);
+    if (!methods.length && !canList) {
+      loaderPaths[source] = collection || source === namedPath ? 'incompatible' : 'unavailable';
+      continue;
+    }
+    loaderPaths[source] = 'loaded';
+    const activeModels = new Map();
+    const add = active => {
+      const id = jid(active?.id);
+      if (id) activeModels.set(id, { active, source });
+    };
+    try {
+      const models = canList && (readUnread || !methods.length) ? modelsOf(collection) : null;
+      if (readUnread && models && !unreadSource) {
+        unreadSource = source;
+        for (const model of models) {
+          if (!(model?.unreadCount > 0 || model?.unreadCount === -1)) continue;
+          const id = jid(model.id);
+          if (id) unread.set(id, model.unreadCount);
+          else unresolvedUnread++;
+        }
+      }
+      if (!readUnread) {
+        for (const method of methods) {
+          try { add(collection[method]()); } catch { /* Try other readers. */ }
+        }
+        for (const model of models ?? (activeModels.size ? [] : modelsOf(collection)) ?? []) {
+          if (model?.active === true) add(model);
+        }
+      }
+    } catch {
+      // Keep other paths available when a page collection cannot be read.
+    }
+    for (const [id, entry] of activeModels) {
+      if (!chats.has(id)) chats.set(id, entry);
+    }
+  }
+  const result = { exposed: Object.values(loaderPaths).includes('loaded'), loaderPaths,
+    moduleRegistryPresent: typeof window.__d === 'function', chat: null, activeSource: null,
+    messages: [], conflict: chats.size > 1 };
+  if (readUnread) return { ...result, unreadSource, unresolvedUnread,
+    unread: [...unread].map(([id, count]) => ({ id, count })) };
+  if (chats.size !== 1) return result;
+  const [[chat, { active, source: activeSource }]] = chats;
   let models = [];
   if (readMessages) {
     try {
-      const loaded = active.msgs?.models ?? active.msgs?.getModelsArray?.();
-      if (Array.isArray(loaded)) models = loaded.slice(-100);
+      models = modelsOf(active.msgs)?.slice(-100) ?? [];
+      if (!models.length) {
+        const lastKey = active.lastReceivedKey;
+        const lookup = lastKey?._serialized || lastKey?.$1;
+        const message = typeof lookup === 'string' && named?.Msg?.get?.(lookup);
+        if (message) models = [message];
+      }
     } catch {
       // Keep identity evidence even if the exposed message collection is incompatible.
     }
@@ -41,7 +100,7 @@ export function readActiveStore(readMessages = true) {
     const key = model?.id;
     const id = key?.id;
     const outgoing = key?.fromMe;
-    if (jid(key?.remote) !== chat || typeof outgoing !== 'boolean' || !/^[a-z0-9_.:@-]+$/i.test(id ?? '')) return [];
+    if (jid(key?.remote) !== chat || typeof outgoing !== 'boolean' || typeof id !== 'string' || !/^[a-z0-9_.:@-]+$/i.test(id)) return [];
     const text = typeof model.body === 'string' && model.type === 'chat' ? model.body : null;
     const mediaType = ['image', 'video', 'audio', 'document', 'ptt'].includes(model.type) ? model.type : null;
     return [{ id, chat, outgoing, text, senderId: chat.endsWith('@g.us') ? jid(key.participant ?? model.author) : outgoing ? null : chat,
@@ -49,7 +108,7 @@ export function readActiveStore(readMessages = true) {
         ? new Date(model.t * 1000).toISOString() : null, mediaType,
       caption: mediaType && typeof model.caption === 'string' ? model.caption : null }];
   });
-  return { exposed, chat, messages, conflict: false };
+  return { ...result, chat, activeSource, messages };
 }
 
 export function readPage(contactAction = null, options = {}, readStore = () => ({})) {
@@ -63,6 +122,7 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
     if (contactAction) return false;
     const store = readStore();
     return { idFormat: 'none', renderedBubbles: 0, storeAvailable: !!store.exposed, navigationHint,
+      storeLoaderPaths: store.loaderPaths, storeActiveSource: store.activeSource, moduleRegistryPresent: store.moduleRegistryPresent,
       navigationConfirmed: false,
       identityEvidence: { activeStore: !!store.chat }, identitySource: store.chat ? 'active_store' : null,
       messageSource: store.messages?.length ? 'active_store' : null, chat: store.chat, messages: store.messages ?? [] };
@@ -173,6 +233,7 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
     renderedMessageIds: messages.length,
     navigationConfirmed: viewChanged && (!selectedRow || selectedNavigation),
     storeAvailable: !!store.exposed, navigationHint,
+    storeLoaderPaths: store.loaderPaths, storeActiveSource: store.activeSource, moduleRegistryPresent: store.moduleRegistryPresent,
     identityEvidence: { contactInfo: !!(evidence(contactDrawer).length ||
       (!groupDrawer && directDrawer && phones(contactDrawer).length)), header: !!(phones(header).length || evidence(header).length),
       renderedMessageId: bubbleChats.length === 1, activeStore: !!store.chat }, identitySource: null };
@@ -338,6 +399,8 @@ export async function withPage(target, work) {
     }
     const evaluate = async (expression) => (await call('Runtime.evaluate', { expression, returnByValue: true })).result.value;
     const dom = (action, options) => evaluate(`(${readPage.toString()})(${JSON.stringify(action)}, ${JSON.stringify(options)}, ${readActiveStore.toString()})`);
+    const unreadChats = () => evaluate(`location.origin === ${JSON.stringify(site)}
+      ? (${readActiveStore.toString()})(false, true) : null`);
     const chatList = (chat = null) => evaluate(`(() => {
       const scan = ${readChatList.toString()};
       scan.beforeClick = (row) => {
@@ -373,7 +436,7 @@ export async function withPage(target, work) {
       if (!/^[1-9]\d{5,14}$/.test(number)) return false;
       return call('Page.navigate', { url: `${site}/send?phone=${number}` }).then(result => !result.errorText);
     };
-    return await work({ call, evaluate, snapshot, chatList, openPhone });
+    return await work({ call, evaluate, snapshot, chatList, openPhone, unreadChats });
   } finally {
     socket.close();
   }
