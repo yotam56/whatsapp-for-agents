@@ -14,7 +14,7 @@ export function whatsAppConfig(env) {
     !/^(?:[1-9]\d{0,14}|[A-Z]{2}\.[A-Za-z0-9]{1,128})$/.test(sender))) {
     throw new Error('Set WHATSAPP_ALLOWED_SENDERS to comma-separated WhatsApp numbers or business-scoped user IDs.');
   }
-  return { appSecret, verifyToken, phoneNumberId, allowedSenders };
+  return { appSecret: appSecret.trim(), verifyToken: verifyToken.trim(), phoneNumberId, allowedSenders };
 }
 
 export async function startBridge(config, send, { dbPath, host, port }) {
@@ -24,16 +24,18 @@ export async function startBridge(config, send, { dbPath, host, port }) {
 
   async function deliverPending() {
     while (!stopping) {
-      const event = inbox.claim();
+      const event = inbox.claim(Date.now(), true);
       if (!event) return;
       let reason = null;
+      let retryable = false;
       try {
         await send(notificationFrom(event));
       } catch (error) {
-        reason = error.message;
+        reason = 'Webhook delivery failed';
+        retryable = error?.retryable === true;
       }
-      inbox.finish(event, reason);
-      if (reason !== null) console.error(`Held notification ${event.id}. Run status for details.`);
+      const queued = inbox.finish(event, reason, { retryable });
+      if (reason !== null && !queued) console.error(`Held notification ${event.id}. Run status for details.`);
     }
   }
 

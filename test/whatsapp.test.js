@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
+import { request } from 'node:http';
 import { test } from 'node:test';
 import { startBridge } from '../src/service.js';
 import { createWhatsAppServer, fromWhatsApp } from '../src/whatsapp.js';
@@ -30,7 +31,7 @@ test('recognizes only configured senders and recipients, including business-scop
     change([{ ...example, id: 'wamid.bsuid', from: undefined, from_user_id: 'US.00001' }]),
     change([example], '654321'),
     change(undefined),
-    change([{ ...example, type: 'system' }, { ...example, timestamp: 'invalid' }]),
+    change([{ ...example, type: 'system' }, { ...example, type: 'reaction' }, { ...example, timestamp: 'invalid' }]),
   ), config);
   assert.equal(notifications.length, 2);
   assert.notEqual(notifications[0].id, notifications[1].id);
@@ -93,4 +94,22 @@ test('concurrent deliveries of the same provider message wake the agent once', a
     type: 'whatsapp.message.received',
     ...fromWhatsApp(payload(change([example])), config)[0],
   }]);
+});
+
+test('malformed targets and oversized signed requests are rejected before enqueueing', async t => {
+  const server = createWhatsAppServer(config, { enqueue: assert.fail, wake: assert.fail });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const send = (path, headers) => new Promise((resolve, reject) => {
+    const req = request({ hostname: '127.0.0.1', port: server.address().port, method: 'POST', path, headers }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(await send('//external.example/webhook'), 400);
+  assert.equal(await send('/webhook', { 'x-hub-signature-256': 'sha256=' + '0'.repeat(64),
+    'content-length': 3 * 1024 * 1024 + 1 }), 413);
 });

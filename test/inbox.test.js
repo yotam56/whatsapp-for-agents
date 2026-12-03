@@ -47,3 +47,17 @@ test('pending deliveries survive reopen and an interrupted attempt requires revi
     inbox.close();
   }
 });
+
+test('Cloud delivery retries transient failures with the same ID and allows the next eligible record', () => {
+  const inbox = openInbox(':memory:');
+  try {
+    const receivedAt = new Date(0).toISOString();
+    inbox.enqueue([{ id: 'retry', receivedAt }, { id: 'next', receivedAt }]);
+    const first = inbox.claim(1000, true);
+    assert.equal(inbox.finish(first, 'temporary failure', { retryable: true, now: 1000 }), true);
+    assert.equal(inbox.claim(1100, true).id, 'next');
+    const retried = inbox.claim(31_100, true);
+    assert.equal(retried.id, 'retry');
+    assert.equal(retried.attempts, 2);
+  } finally { inbox.close(); }
+});

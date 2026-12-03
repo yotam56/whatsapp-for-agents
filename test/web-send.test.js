@@ -107,3 +107,19 @@ test('the in-page send guard accepts an empty verified view and clears its own b
     await assert.rejects(sendVerifiedMessage(page, chat, 'wrong chat', assert.fail), /expired before typing/);
   }
 });
+
+test('the store-based send guard refuses a changed active chat before touching the composer', async () => {
+  const header = { isConnected: true, getAttribute: () => null, querySelectorAll: () => [] };
+  const main = { contains: () => true, querySelector: selector => selector === 'header' ? header : null,
+    querySelectorAll: () => [] };
+  let reads = 0;
+  const window = { __waBridgeVerifiedChat: { chat, token: 'token', header, main, anchor: header, anchorId: null, storeChat: chat },
+    require: () => ({ Chat: { getModelsArray: () => [{ active: true, id: ++reads === 1 ? chat : '15550000189@c.us' }] } }) };
+  const context = { window, URLSearchParams, location: { origin: 'https://web.whatsapp.com' },
+    document: { querySelector: selector => selector === '#main' ? main : null, querySelectorAll: () => [],
+      execCommand: assert.fail } };
+  const page = { snapshot: async () => ({ chat, token: 'token', identitySource: 'active_store', messages: [] }),
+    evaluate: async script => runInNewContext(script, context) };
+  await assert.rejects(sendVerifiedMessage(page, chat, 'fixture', assert.fail), /expired before typing/);
+  assert.equal(reads, 2);
+});

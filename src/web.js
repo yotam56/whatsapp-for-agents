@@ -190,11 +190,13 @@ export function recordSnapshot(db, snapshot, now = new Date(), options = {}) {
           (!message.text?.trim() && !(options.batch && message.mediaType))) continue;
         captured = true;
         if (options.batch) {
-          enqueueBatch(db, snapshot.chat, message, now, key);
+          enqueueBatch(db, snapshot.chat, message, now, key, snapshot.identitySource);
           continue;
         }
         const id = createHash('sha256').update(key).digest('hex');
         enqueue.run(id, snapshot.chat, message.id, now.toISOString());
+        db.prepare('INSERT INTO web_context (event_id, messages, batch_until, identity_source) VALUES (?, ?, 0, ?)')
+          .run(id, JSON.stringify([message]), snapshot.identitySource ?? null);
       }
     }
     db.exec('COMMIT');
@@ -205,7 +207,7 @@ export function recordSnapshot(db, snapshot, now = new Date(), options = {}) {
   }
 }
 
-function enqueueBatch(db, chat, message, now, key) {
+function enqueueBatch(db, chat, message, now, key, source) {
   const batch = db.prepare(`
     SELECT web_context.event_id, web_context.messages, web_events.received_at
     FROM web_context JOIN web_events ON web_events.id = web_context.event_id
@@ -214,15 +216,16 @@ function enqueueBatch(db, chat, message, now, key) {
   `).get(chat, now.getTime());
   if (batch) {
     const until = Math.min(Date.parse(batch.received_at) + 4000, now.getTime() + 2000);
-    db.prepare('UPDATE web_context SET messages = ?, batch_until = ? WHERE event_id = ?')
-      .run(JSON.stringify([...JSON.parse(batch.messages), message]), until, batch.event_id);
+    db.prepare(`UPDATE web_context SET messages = ?, batch_until = ?,
+      identity_source = CASE WHEN identity_source = ? THEN identity_source ELSE NULL END WHERE event_id = ?`)
+      .run(JSON.stringify([...JSON.parse(batch.messages), message]), until, source ?? null, batch.event_id);
     return;
   }
   const id = createHash('sha256').update(key).digest('hex');
   db.prepare('INSERT INTO web_events (id, chat, message_id, received_at) VALUES (?, ?, ?, ?)')
     .run(id, chat, message.id, now.toISOString());
-  db.prepare('INSERT INTO web_context (event_id, messages, batch_until) VALUES (?, ?, ?)')
-    .run(id, JSON.stringify([message]), now.getTime() + 2000);
+  db.prepare('INSERT INTO web_context (event_id, messages, batch_until, identity_source) VALUES (?, ?, ?, ?)')
+    .run(id, JSON.stringify([message]), now.getTime() + 2000, source ?? null);
 }
 
 export function claimDelivery(db, now = Date.now()) {
@@ -440,7 +443,11 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
       console.log('Delivery queued for retry with the same event ID.');
       return;
     }
-    const context = db.prepare('SELECT messages, approved_at FROM web_context WHERE event_id = ?').get(id);
+    const context = db.prepare('SELECT messages, approved_at, identity_source FROM web_context WHERE event_id = ?').get(id);
+    if (command === 'web-read' && context?.identity_source && allowed(event.chat)) {
+      printReadContext(config, db, event, context);
+      return;
+    }
     if (command === 'web-approve') {
       if (!validApproval(config, await readText())) throw new Error('Owner approval token was not accepted.');
       const change = db.prepare(`
@@ -500,21 +507,15 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
                 return false;
               }
               if (command === 'web-read' && messages) {
-                const canonicalMessages = messages.map(message => aliases.includes(message.chat)
-                  ? { ...message, chat, senderId: message.outgoing ? null : chat } : message);
-                const latest = canonicalMessages.at(-1);
-                console.log(JSON.stringify({ id, chatId: chat, ...chatAccess(config, chat),
-                  senderId: latest.senderId ?? null, senderName: latest.senderName ?? null,
-                  replyAllowed: mayReply(config, chat, false, aliases, snapshot.identitySource), messageIds,
-                  text: canonicalMessages.map(message => message.text).filter(Boolean).join('\n'),
-                  ...(chat.endsWith('@g.us') ? { groupName: snapshot.groupName ?? latest.groupName ?? null } : {}), messages: canonicalMessages }));
+                printReadContext(config, db, { ...event, chat }, { ...context, identity_source: snapshot.identitySource,
+                  groupName: snapshot.groupName });
                 return true;
               }
               const keys = new Set(messageIds.map(messageId => messageKey(chat, messageId)));
               const message = snapshot.messages.findLast(item => !item.outgoing && keys.has(messageKey(chat, item.id)));
               if (!message) return false;
               if (command === 'web-read') {
-                console.log(JSON.stringify({ id, chatId: chat, ...chatAccess(config, chat),
+                console.log(JSON.stringify({ id, chatId: chat, ...chatAccess(config, chat, snapshot.identitySource),
                   senderId: message.senderId ?? null, senderName: message.senderName ?? null,
                   replyAllowed: mayReply(config, chat, false, aliases, snapshot.identitySource), messageIds: [message.id], text: message.text,
                   ...(chat.endsWith('@g.us') ? { groupName: snapshot.groupName ?? message.groupName ?? null, messages: [message] } : {}) }));
@@ -551,6 +552,19 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
   } finally {
     db.close();
   }
+}
+
+function printReadContext(config, db, event, context) {
+  const chat = event.chat;
+  const aliases = linkedLids(db, chat);
+  const messages = JSON.parse(context.messages).map(message => aliases.includes(message.chat)
+    ? { ...message, chat, senderId: message.outgoing ? null : chat } : message);
+  const latest = messages.at(-1);
+  console.log(JSON.stringify({ id: event.id, chatId: chat, ...chatAccess(config, chat, context.identity_source),
+    senderId: latest.senderId ?? null, senderName: latest.senderName ?? null,
+    replyAllowed: mayReply(config, chat, false, aliases, context.identity_source),
+    messageIds: messages.map(message => message.id), text: messages.map(message => message.text).filter(Boolean).join('\n'),
+    ...(chat.endsWith('@g.us') ? { groupName: context.groupName ?? latest.groupName ?? null } : {}), messages }));
 }
 
 export async function proactiveSend(db, { chat, token, requestId, config, allowed, port, readText },
