@@ -77,7 +77,9 @@ export function readPage(contactAction = null, options = {}) {
     const declaredSender = node.getAttribute('data-sender-jid') || bubble.getAttribute('data-sender-jid');
     const actor = parts?.[3].split('_').at(-1);
     const author = bubble.querySelector('[data-testid="message-author"], [data-testid="author"]');
-    const senderId = [declaredSender, actor, phone(author?.getAttribute('title'))].find(value =>
+    const authorNumber = author?.getAttribute('data-phone-number') ||
+      author?.querySelector('a[href^="tel:"]')?.getAttribute('href');
+    const senderId = [declaredSender, actor, phone(authorNumber)].find(value =>
       /^[a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid)$/i.test(value || '')) ?? null;
     const details = bubble.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text');
     const senderName = details?.match(/^\[[^\]]+\]\s*(.*?):\s*$/)?.[1] ?? null;
