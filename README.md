@@ -53,7 +53,7 @@ This is a browser-based mode with limited coverage. It skips ambiguous sidebar r
 
 Run `whatsapp-for-agents --env-file .env.web web-doctor` to inspect login state, visible row counts, masked IDs, and the open chat’s bubble format. It reports which evidence is available, the source that verified the chat, and whether stable message IDs came from the page or the active chat model. This command never opens chat details or clicks controls. A number in the navigation URL is only a hint. The watcher can read an active chat model if WhatsApp already exposes a compatible one. It can also verify a chat from structured contact information or rendered IDs.
 
-The sidebar scan continues when the open chat is unverifiable. Candidates lacking identity or stable message IDs remain pending in SQLite for retry. They produce no message webhook and cannot receive a reply until verified. `web-status` in all-chats mode shows pending candidates, coverage faults, heartbeat, reply settings, latest event per chat, and timings. Filter the Grok Bot reply routine to `whatsapp.message.received` so rate-limited `whatsapp.fault` events use no model tokens.
+The sidebar scan continues when the open chat is unverifiable. Candidates lacking identity or stable message IDs remain pending in SQLite. After six failed attempts, they pause until the sidebar shows new activity. They produce no message webhook and cannot receive a reply until verified. `web-status` in all-chats mode shows pending and paused candidates, coverage faults, heartbeat, reply settings, latest event per chat, and timings. Filter the Grok Bot reply routine to `whatsapp.message.received` so rate-limited `whatsapp.fault` events use no model tokens.
 
 | Setting | Effect |
 | --- | --- |

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { chatAccess, chatCandidates, mayReply, recordFault, webConfig } from '../src/web-scope.js';
+import { acknowledgeRow, chatAccess, chatCandidates, mayReply, recordFault, webConfig } from '../src/web-scope.js';
 import { claimDelivery, openWebInbox, scanAll } from '../src/web.js';
 
 const direct = '15550000001@c.us';
@@ -224,4 +224,18 @@ test('a late proof for the old chat does not resolve a row click that did not na
   await scanAll(db, page, () => true);
   assert.equal(db.prepare('SELECT count(*) AS count FROM web_events').get().count, 0);
   assert.equal(db.prepare('SELECT count(*) AS count FROM web_candidates').get().count, 1);
+});
+
+test('unverified rows pause after repeated failure and new activity makes them eligible again', (t) => {
+  const db = openWebInbox(':memory:');
+  t.after(() => db.close());
+  const hint = 'hint:Fixture';
+  chatCandidates(db, [row(hint, 'baseline')]);
+  const changed = row(hint, 'changed', 1);
+  assert.equal(chatCandidates(db, [changed]).length, 1);
+  for (let i = 0; i < 6; i++) acknowledgeRow(db, changed, false);
+  db.exec('UPDATE web_candidates SET retry_at = 0');
+  assert.equal(chatCandidates(db, [changed]).length, 0);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM web_candidates').get().count, 1);
+  assert.equal(chatCandidates(db, [row(hint, 'new activity', 2)]).length, 1);
 });

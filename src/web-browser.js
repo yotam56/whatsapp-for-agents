@@ -55,18 +55,19 @@ export function readActiveStore(readMessages = true) {
 export function readPage(contactAction = null, options = {}, readStore = () => ({})) {
   if (location.origin !== 'https://web.whatsapp.com') return null;
   const navigationHint = new URLSearchParams(location.search ?? '').has('phone') || !!location.hash;
+  const selectedRow = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
+  const navigation = window.__waBridgeRowNavigation;
   const main = document.querySelector('#main') ??
     document.querySelector('[data-testid="conversation-panel-wrapper"], [data-testid="conversation-panel"]');
   if (!main) {
     if (contactAction) return false;
     const store = readStore();
     return { idFormat: 'none', renderedBubbles: 0, storeAvailable: !!store.exposed, navigationHint,
+      navigationConfirmed: false,
       identityEvidence: { activeStore: !!store.chat }, identitySource: store.chat ? 'active_store' : null,
       messageSource: store.messages?.length ? 'active_store' : null, chat: store.chat, messages: store.messages ?? [] };
   }
   const header = main.querySelector('header');
-  const selectedRow = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
-  const navigation = window.__waBridgeRowNavigation;
   const idAttributes = ['data-id', 'data-message-id', 'data-msg-id'];
   const bubbleSelector = '.message-in, .message-out, [data-testid="msg-container"]';
   const messageSelector = '[data-id], [data-message-id], [data-msg-id], .message-in[id], .message-out[id], [data-testid="msg-container"][id]';
@@ -162,14 +163,15 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
   const idFormat = messages.length === 0 ? 'none' : messages.every(message => message.chat) ? 'prefixed'
     : messages.some(message => message.chat) ? 'mixed' : 'bare';
   const store = readStore(!messages.length);
+  const selectedNavigation = !!navigation && !!selectedRow &&
+    selectedRow.closest('[role="row"], [data-testid="cell-frame-container"]') === navigation.row;
+  const viewChanged = !!navigation &&
+    (main !== navigation.main || (!!navigation.header &&
+      (header !== navigation.header || header?.innerText !== navigation.headerText) &&
+      !!navigation.anchor && !navigation.anchor.isConnected));
   const structure = { idFormat, contactOpen: !!drawer, renderedBubbles: main.querySelectorAll(bubbleSelector).length,
     renderedMessageIds: messages.length,
-    navigationConfirmed: !!navigation && (
-      (!!selectedRow && selectedRow.closest('[role="row"], [data-testid="cell-frame-container"]') === navigation.row &&
-        selectedRow !== navigation.selectedRow) ||
-      (!!navigation.header && (header !== navigation.header || header?.innerText !== navigation.headerText) &&
-        !!navigation.anchor && !navigation.anchor.isConnected)
-    ),
+    navigationConfirmed: viewChanged && (!selectedRow || selectedNavigation),
     storeAvailable: !!store.exposed, navigationHint,
     identityEvidence: { contactInfo: !!(evidence(contactDrawer).length ||
       (!groupDrawer && directDrawer && phones(contactDrawer).length)), header: !!(phones(header).length || evidence(header).length),
@@ -342,7 +344,7 @@ export async function withPage(target, work) {
         const main = document.querySelector('#main, [data-testid="conversation-panel-wrapper"], [data-testid="conversation-panel"]');
         const header = main?.querySelector('header');
         window.__waBridgeRowNavigation = {
-          row, header, headerText: header?.innerText,
+          row, main, header, headerText: header?.innerText,
           anchor: main?.querySelector('.message-in, .message-out, [data-testid="msg-container"]'),
           selectedRow: document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]'),
         };

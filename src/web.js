@@ -112,7 +112,7 @@ export function recordSnapshot(db, snapshot, now = new Date(), options = {}) {
       }
     }
     db.exec('COMMIT');
-    return complete && (!options.batch || !options.candidate || captured || confirmedOutgoing);
+    return complete && (!options.batch || !options.candidate || captured || unread === 0);
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
@@ -322,8 +322,9 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
           ORDER BY seq DESC
         `).all();
         const pendingCandidates = db.prepare('SELECT count(*) AS total FROM web_candidates').get().total;
+        const parkedCandidates = db.prepare('SELECT count(*) AS total FROM web_candidates WHERE attempts >= 6').get().total;
         console.log(JSON.stringify({ scope: config.scope, owners: [...config.owners], replyPolicy: config.replyPolicy, runtime,
-          pendingCandidates, chats, events }, null, 2));
+          pendingCandidates, parkedCandidates, chats, events }, null, 2));
       } else {
         console.log(JSON.stringify(events, null, 2));
       }
@@ -492,6 +493,7 @@ export async function scanAll(db, page, allowed) {
     if (changedHere) acknowledgeRow(db, changedHere, complete);
   }
   let fault = list.rowCount > list.rows.length ? 'some_chat_rows_ambiguous' : '';
+  if (!current?.chat && activeRow && candidates.some(row => row.id === activeRow.id)) fault ||= 'open_chat_unverified';
   if (current?.renderedBubbles && !current.chat) fault ||= 'open_chat_unverified';
   else if (current?.renderedBubbles && !current.messages.length) fault ||= 'open_chat_message_ids_unavailable';
   let navigated = false;

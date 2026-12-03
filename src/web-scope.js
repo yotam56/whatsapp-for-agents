@@ -120,7 +120,7 @@ export async function openVerifiedChat(page, chat, hint = null) {
     await delay(125);
     const snapshot = await page.snapshot({ fresh: true });
     if (snapshot?.chat && snapshot.chat === chat) return snapshot;
-    if (!chat && snapshot?.chat && snapshot.navigationConfirmed) return snapshot;
+    if (!chat && snapshot?.chat && snapshot.chat !== before?.chat && snapshot.navigationConfirmed) return snapshot;
     if (chat && snapshot?.chat && snapshot.chat !== before?.chat) return null;
   }
   return null;
@@ -142,7 +142,9 @@ export function chatCandidates(db, rows) {
   const pending = db.prepare('SELECT snapshot FROM web_candidates WHERE chat = ?');
   const saveCandidate = db.prepare(`
     INSERT INTO web_candidates (chat, snapshot, retry_at) VALUES (?, ?, 0)
-    ON CONFLICT (chat) DO UPDATE SET snapshot = excluded.snapshot
+    ON CONFLICT (chat) DO UPDATE SET snapshot = excluded.snapshot,
+      retry_at = CASE WHEN attempts >= 6 THEN 0 ELSE retry_at END,
+      attempts = CASE WHEN attempts >= 6 THEN 0 ELSE attempts END
   `);
   const baseline = !db.prepare("SELECT 1 FROM web_runtime WHERE key = 'all_baselined'").get();
   const clockTime = /^\d{1,2}:\d{2}(?::\d{2})?(?:\s?[ap]\.?m\.?)?$/i;
@@ -170,7 +172,7 @@ export function chatCandidates(db, rows) {
     throw error;
   }
   const rendered = new Set(rows.map(row => row.id));
-  return db.prepare('SELECT chat, snapshot FROM web_candidates WHERE retry_at <= ? ORDER BY retry_at, rowid').all(Date.now())
+  return db.prepare('SELECT chat, snapshot FROM web_candidates WHERE attempts < 6 AND retry_at <= ? ORDER BY retry_at, rowid').all(Date.now())
     .filter(row => rendered.has(row.chat)).map(row => JSON.parse(row.snapshot));
 }
 
