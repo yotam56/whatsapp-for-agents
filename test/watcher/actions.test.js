@@ -1,0 +1,128 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHistoryRequest, createSend, getRequest, parseRequest } from '../../src/store/requests.js';
+import { activeFaults, raiseFault } from '../../src/store/faults.js';
+import { processRequests } from '../../src/watcher/actions.js';
+import { ingestMessage } from '../../src/watcher/ingest.js';
+import { message } from '../helpers/fake-engine.js';
+import { BASE, watcherCtx } from '../helpers/watcher-ctx.js';
+
+const req = (t, id) => parseRequest(getRequest(t.db, id));
+
+test('send happy path: sending, then sent with the message id', async () => {
+  const t = watcherCtx();
+  let stateDuringSend = null;
+  t.engine.sendScript.push(args => {
+    stateDuringSend = getRequest(t.db, r.id).state;
+    assert.equal(args.chatId, '1555000@c.us');
+    assert.equal(args.text, 'hello there');
+    return { status: 'sent', messageId: 'WAID1', echo: false };
+  });
+  const r = createSend(t.db, { chat: '1555000@c.us', text: 'hello there', now: BASE });
+  await processRequests(t.ctx, t.engine);
+  assert.equal(stateDuringSend, 'sending', 'durable before the browser action');
+  const row = req(t, r.id);
+  assert.equal(row.state, 'sent');
+  assert.equal(row.result.message_id, 'WAID1');
+});
+
+test('a send whose echo arrives first still ends sent with the id', async () => {
+  const t = watcherCtx();
+  t.ctx.dispatcher = t.dispatcher;
+  t.engine.onMessage(m => ingestMessage(t.ctx, m, {}));
+  const r = createSend(t.db, { chat: '1555000@c.us', text: 'hi', now: BASE });
+  await processRequests(t.ctx, t.engine);
+  const row = req(t, r.id);
+  assert.equal(row.state, 'sent');
+  assert.equal(row.result.message_id, 'SENT1');
+});
+
+test('a failed send is recorded with its code and nothing is retried', async () => {
+  const t = watcherCtx();
+  t.engine.sendScript.push({ status: 'failed', code: 'chat_mismatch' });
+  const r = createSend(t.db, { chat: '1555000@c.us', text: 'x', now: BASE });
+  await processRequests(t.ctx, t.engine);
+  const row = req(t, r.id);
+  assert.equal(row.state, 'failed');
+  assert.equal(row.error.code, 'chat_mismatch');
+  assert.equal(row.error.retryable, false);
+  await processRequests(t.ctx, t.engine);
+  assert.equal(t.engine.sends.length, 1);
+});
+
+test('a send timeout becomes unknown with send_unknown, is never retried, and an echo resolves it', async () => {
+  const t = watcherCtx();
+  t.engine.sendScript.push('timeout');
+  const r = createSend(t.db, { chat: '1555000@c.us', text: 'maybe sent', now: BASE });
+  await processRequests(t.ctx, t.engine);
+  assert.equal(req(t, r.id).state, 'unknown');
+  let faults = activeFaults(t.db);
+  assert.equal(faults.length, 1);
+  assert.equal(faults[0].code, 'send_unknown');
+  assert.equal(faults[0].key, r.id);
+  await processRequests(t.ctx, t.engine);
+  await processRequests(t.ctx, t.engine);
+  assert.equal(t.engine.sends.length, 1, 'never resent');
+  ingestMessage(t.ctx, message({ id: 'ECHO', ts: BASE + 3000, fromMe: true, text: 'maybe sent' }), {});
+  assert.equal(req(t, r.id).state, 'sent');
+  assert.equal(req(t, r.id).result.message_id, 'ECHO');
+  faults = activeFaults(t.db);
+  assert.equal(faults.length, 0);
+});
+
+test('an unexpected throw from engine.send is treated as unknown, not failed', async () => {
+  const t = watcherCtx();
+  t.engine.sendScript.push(() => { throw new Error('boom'); });
+  const r = createSend(t.db, { chat: '1555000@c.us', text: 'x', now: BASE });
+  await processRequests(t.ctx, t.engine);
+  assert.equal(req(t, r.id).state, 'unknown');
+});
+
+test('account_restricted blocks sends without touching the browser', async () => {
+  const t = watcherCtx();
+  raiseFault(t.db, 'account_restricted', '', null, BASE);
+  const r = createSend(t.db, { chat: '1555000@c.us', text: 'x', now: BASE });
+  await processRequests(t.ctx, t.engine);
+  const row = req(t, r.id);
+  assert.equal(row.state, 'failed');
+  assert.equal(row.error.code, 'account_restricted');
+  assert.equal(t.engine.sends.length, 0);
+});
+
+test('requests run one at a time, oldest first', async () => {
+  const t = watcherCtx();
+  let active = 0, peak = 0;
+  const slow = () => { active++; peak = Math.max(peak, active); return new Promise(r => setImmediate(() => { active--; r({ status: 'sent', echo: false }); })); };
+  t.engine.sendScript.push(slow, slow);
+  const a = createSend(t.db, { chat: '1555000@c.us', text: 'a', now: BASE });
+  t.clock.advance(5000);
+  const b = createSend(t.db, { chat: '1666000@c.us', text: 'b', now: BASE + 5000 });
+  await processRequests(t.ctx, t.engine);
+  assert.equal(peak, 1);
+  assert.deepEqual(t.engine.sends.map(s => s.text), ['a', 'b']);
+  assert.equal(req(t, a.id).state, 'sent');
+  assert.equal(req(t, b.id).state, 'sent');
+});
+
+test('a history request loads messages into the store and finishes done', async () => {
+  const t = watcherCtx({ baseline: BASE });
+  t.engine.store(message({ id: 'OLD1', ts: BASE - 3 * 86400000 }));
+  t.engine.store(message({ id: 'OLD2', ts: BASE - 2 * 86400000 }));
+  const r = createHistoryRequest(t.db, { chat: '1555000@c.us', limit: 20, now: BASE });
+  await processRequests(t.ctx, t.engine);
+  const row = req(t, r.id);
+  assert.equal(row.state, 'done');
+  assert.equal(t.db.prepare('SELECT count(*) AS n FROM messages').get().n, 2);
+  assert.equal(t.fetch.calls.length, 0, 'history older than the baseline never wakes');
+});
+
+test('a history request that cannot load fails and does not block the queue', async () => {
+  const t = watcherCtx();
+  t.engine.loadFails.add('1555000@c.us');
+  const h = createHistoryRequest(t.db, { chat: '1555000@c.us', limit: 5, now: BASE });
+  const s = createSend(t.db, { chat: '1555000@c.us', text: 'x', now: BASE + 1 });
+  await processRequests(t.ctx, t.engine);
+  assert.equal(req(t, h.id).state, 'failed');
+  assert.equal(req(t, h.id).error.code, 'engine_unavailable');
+  assert.equal(req(t, s.id).state, 'sent');
+});
