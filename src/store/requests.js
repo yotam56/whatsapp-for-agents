@@ -84,17 +84,20 @@ export function markStaleSendingUnknown(db, now) {
   });
 }
 
-// ts is the echoed message's time in ms. A message id already linked to a send is never
-// linked to another one.
+// ts is the echoed message's time in ms. `chat` is one chat id or a list (a phone chat and its
+// linked LIDs). A message id already linked to a send is never linked to another one. When more
+// than one send could own the echo, none is linked: an echo is proof for one send only.
 export function correlateEcho(db, { chat, text, messageId, ts }) {
+  const chats = Array.isArray(chat) ? chat : [chat];
   return withTx(db, () => {
     const owned = db.prepare(`SELECT 1 FROM requests WHERE kind = 'send' AND result IS NOT NULL
       AND json_extract(result, '$.message_id') = ?`).get(messageId);
     if (owned) return null;
-    const row = db.prepare(`SELECT id FROM requests WHERE kind = 'send' AND state IN ('sending', 'unknown')
-      AND chat = ? AND text_hash = ? AND created_at <= ? AND created_at >= ? ORDER BY created_at LIMIT 1`)
-      .get(chat, textHash(text), ts + ECHO_WINDOW_MS, ts - ECHO_WINDOW_MS);
-    if (!row) return null;
+    const rows = db.prepare(`SELECT id FROM requests WHERE kind = 'send' AND state IN ('sending', 'unknown')
+      AND chat IN (${chats.map(() => '?').join(', ')}) AND text_hash = ? AND created_at <= ? AND created_at >= ?
+      LIMIT 2`).all(...chats, textHash(text), ts + ECHO_WINDOW_MS, ts - ECHO_WINDOW_MS);
+    if (rows.length !== 1) return null;
+    const [row] = rows;
     db.prepare("UPDATE requests SET state = 'sent', result = ?, updated_at = ? WHERE id = ?")
       .run(JSON.stringify({ message_id: messageId }), ts, row.id);
     return row.id;

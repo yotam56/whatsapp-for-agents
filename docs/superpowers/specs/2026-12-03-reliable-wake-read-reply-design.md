@@ -395,7 +395,8 @@ carry `from.phone` and `from_me`.
   so the bridge cannot record it beforehand. Instead:
   - when a `from_me` message appears in a chat with a `sending` or `unknown` send record whose text
     hash matches, within 2 min of the record, the bridge links that message id to the record and
-    marks it `sent`;
+    marks it `sent`. If more than one record matches, none is linked: an `unknown` send is never
+    marked `sent` on an echo that another send could own;
   - this also runs during catch-up, so a send interrupted by a crash is resolved on restart when
     its message is in the store;
   - if the builder uses a store send action that lets the id be chosen before sending, it may

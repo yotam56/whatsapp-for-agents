@@ -33,13 +33,10 @@ export function ingestMessage(ctx, msg, { catchUp = false, wake = true } = {}) {
   if (firstSeen && msg.from_me && msg.type === 'text' && typeof msg.text?.body === 'string') {
     const ts = Date.parse(msg.timestamp);
     if (Number.isFinite(ts)) {
-      for (const candidate of sendChats(db, msg.chat.id, chat)) {
-        const requestId = correlateEcho(db, { chat: candidate, text: msg.text.body, messageId: msg.id, ts });
-        if (requestId) {
-          clearFault(db, 'send_unknown', requestId, now);
-          ctx.log?.({ level: 'info', event: 'send_correlated', request_id: requestId, message_id: msg.id });
-          break;
-        }
+      const requestId = correlateEcho(db, { chat: sendChats(db, msg.chat.id, chat), text: msg.text.body, messageId: msg.id, ts });
+      if (requestId) {
+        clearFault(db, 'send_unknown', requestId, now);
+        ctx.log?.({ level: 'info', event: 'send_correlated', request_id: requestId, message_id: msg.id });
       }
     }
   }

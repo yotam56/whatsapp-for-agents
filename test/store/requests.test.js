@@ -101,6 +101,28 @@ test('correlateEcho never links a message id that already belongs to another sen
   assert.equal(correlateEcho(db, { chat: '1@c.us', text: 'Got it', messageId: 'W2', ts: T + 61_000 }), second.id);
 });
 
+test('correlateEcho links nothing when more than one send could own the echo', () => {
+  const db = openDb(':memory:');
+  const a = send(db, { text: 'ok', now: T });
+  finishRequest(db, a.id, 'unknown', {}, T + 1000);
+  const b = send(db, { text: 'ok', now: T + 30_000 });
+  db.prepare("UPDATE requests SET state = 'sending' WHERE id = ?").run(b.id);
+  assert.equal(correlateEcho(db, { chat: '1@c.us', text: 'ok', messageId: 'B_MSG', ts: T + 31_000 }), null);
+  assert.equal(getRequest(db, a.id).state, 'unknown', 'the unknown send is not marked sent without proof');
+  assert.equal(getRequest(db, a.id).result, null);
+  assert.equal(getRequest(db, b.id).state, 'sending');
+});
+
+test('correlateEcho counts candidates across every chat id it is given', () => {
+  const db = openDb(':memory:');
+  const a = send(db, { chat: '777@lid', text: 'ok', now: T });
+  db.prepare("UPDATE requests SET state = 'unknown' WHERE id = ?").run(a.id);
+  const b = send(db, { chat: '1@c.us', text: 'ok', now: T + 1000 });
+  db.prepare("UPDATE requests SET state = 'unknown' WHERE id = ?").run(b.id);
+  assert.equal(correlateEcho(db, { chat: ['1@c.us', '777@lid'], text: 'ok', messageId: 'W', ts: T + 2000 }), null);
+  assert.equal(correlateEcho(db, { chat: ['1@c.us'], text: 'ok', messageId: 'W', ts: T + 2000 }), b.id);
+});
+
 test('claimNextRequest can be limited to sends, leaving history queued', () => {
   const db = openDb(':memory:');
   const h = createHistoryRequest(db, { chat: '1@c.us', limit: 5, now: T });

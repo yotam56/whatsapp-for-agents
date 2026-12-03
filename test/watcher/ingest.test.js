@@ -62,6 +62,20 @@ test('an echo on the LID chat matches a send queued for its phone chat', () => {
   assert.equal(getRequest(t.db, req.id).state, 'sent');
 });
 
+test('an echo that two sends could own resolves neither, and send_unknown stays open', () => {
+  const t = watcherCtx();
+  t.db.prepare("INSERT INTO aliases (lid, pn, source) VALUES ('777@lid', '1555000@c.us', 'test')").run();
+  const a = createSend(t.db, { chat: '777@lid', text: 'ok', now: BASE });
+  t.db.prepare("UPDATE requests SET state = 'unknown' WHERE id = ?").run(a.id);
+  raiseFault(t.db, 'send_unknown', a.id, { request_id: a.id }, BASE);
+  const b = createSend(t.db, { chat: '1555000@c.us', text: 'ok', now: BASE + 30_000 });
+  t.db.prepare("UPDATE requests SET state = 'sending' WHERE id = ?").run(b.id);
+  ingestMessage(t.ctx, message({ id: 'E3', ts: BASE + 31_000, fromMe: true, text: 'ok' }), {});
+  assert.equal(getRequest(t.db, a.id).state, 'unknown');
+  assert.equal(getRequest(t.db, b.id).state, 'sending');
+  assert.deepEqual(activeFaults(t.db).map(f => f.key), [a.id]);
+});
+
 test('re-ingesting an already recorded own message never resolves a later send with the same text', async () => {
   const { runReconcile } = await import('../../src/watcher/reconcile.js');
   const { processRequests } = await import('../../src/watcher/actions.js');
