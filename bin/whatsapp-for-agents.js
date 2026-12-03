@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env -S node --
 // node:sqlite prints an ExperimentalWarning on stderr, which must carry only JSON. Drop that one
 // warning (others pass through), then load the CLI.
 const emitWarning = process.emitWarning;

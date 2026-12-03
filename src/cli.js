@@ -1,5 +1,6 @@
 // The CLI core: parse global flags, dispatch to src/commands/*, print JSON. bin/ is a thin shell
 // around runCli so tests can drive it in-process with injected stdin, clock and engine.
+import { existsSync } from 'node:fs';
 import { loadConfig } from './config.js';
 import { BridgeError, toErrorJson } from './errors.js';
 import { openDb } from './store/db.js';
@@ -9,7 +10,7 @@ const COMMANDS = {
   init: { load: () => import('./commands/init.js'), db: false, about: 'Write a private (0600) env template.' },
   watch: { load: () => import('./commands/watch.js'), db: true, about: 'Run the watcher.' },
   status: { load: () => import('./commands/status.js'), db: true, about: 'Health and recent events; exit 1 if unhealthy.' },
-  doctor: { load: () => import('./commands/doctor.js'), db: false, about: 'Setup diagnostics; --probe checks the store internals.' },
+  doctor: { load: () => import('./commands/doctor.js'), db: 'optional', about: 'Setup diagnostics; --probe checks the store internals.' },
   read: { load: () => import('./commands/read.js'), db: true, about: 'read EVENT_ID [--context N]: the event plus earlier messages.' },
   history: { load: () => import('./commands/history.js'), db: true, about: 'history CHAT_ID [--limit N] [--before MSG_ID].' },
   reply: { load: () => import('./commands/reply.js'), db: true, about: 'reply EVENT_ID [--quote MSG_ID] [--idempotency-key K]; text on stdin.' },
@@ -55,7 +56,10 @@ export async function runCli({
     }
     if (target !== name) warn('deprecated_command', `${name} is deprecated; use ${target}.`);
 
-    if (command.db) db = openDb(config.dbPath, { now: now() });
+    // doctor looks at an existing database but never creates one.
+    if (command.db === true || (command.db === 'optional' && (config.dbPath === ':memory:' || existsSync(config.dbPath)))) {
+      db = openDb(config.dbPath, { now: now() });
+    }
     const result = await (await command.load()).run({
       config, args, stdin, db, now, sleep, engineFactory, cwd, signalSource, log, watcherOptions,
     });

@@ -1,6 +1,7 @@
 // doctor [--probe]: setup diagnostics. Ids are masked; the webhook key is never printed.
 import { requireWebhook } from '../config.js';
-import { parse } from './shared.js';
+import { getMeta } from '../store/db.js';
+import { parse, watcherAlive } from './shared.js';
 
 const ID_KEYS = new Set(['id', 'phone', 'lid', 'pn', 'jid']);
 const mask = value => `***${String(value).replace(/\D/g, '').slice(-4)}`;
@@ -17,7 +18,7 @@ export function maskIds(value, key = '') {
   return value;
 }
 
-export async function run({ config, args, engineFactory }) {
+export async function run({ config, args, engineFactory, db = null, now = () => Date.now() }) {
   const { values } = parse(args, { probe: { type: 'boolean' } }, { name: 'doctor' });
   const problems = [];
   let webhookHttps = false;
@@ -33,12 +34,24 @@ export async function run({ config, args, engineFactory }) {
   };
   const engine = engineFactory(config, () => {});
   try {
-    const health = await engine.health();
+    let health = await engine.health();
     output.chrome = health.chrome;
     output.tab = health.tab;
-    output.engine = maskIds(health);
     if (health.chrome !== 'ok') problems.push('Chrome is not reachable on the debugging port.');
     else if (health.tab !== 'ok') problems.push(`WhatsApp Web tab: ${health.tab}.`);
+    else if (db && watcherAlive(db, now())) {
+      // A second session would install a second listener next to the watcher's: read its snapshot.
+      let snap = null;
+      try { snap = JSON.parse(getMeta(db, 'health')); } catch { /* none yet */ }
+      output.watcher = { alive: true };
+      if (snap) health = { ...snap, source: 'watcher_snapshot' };
+    } else {
+      // No watcher: attach (installs the read-only listener binding; never types or sends).
+      const attached = await engine.attach();
+      if (attached.ok) health = await engine.health();
+      else problems.push(`Could not attach to WhatsApp Web: ${attached.fault}.`);
+    }
+    output.engine = maskIds(health);
     if (values.probe) output.probe = maskIds(await engine.probe());
   } catch (error) {
     problems.push(`Engine check failed: ${error?.message || error}`);

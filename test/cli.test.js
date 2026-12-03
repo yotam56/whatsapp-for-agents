@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { openDb } from '../src/store/db.js';
 import { recordMessage } from '../src/store/messages.js';
@@ -49,6 +49,21 @@ test('removed 0.2 commands are usage errors', () => {
     const r = spawn(c);
     assert.equal(r.status, 1, c);
     assert.equal(JSON.parse(r.stderr).error.code, 'usage', c);
+  }
+});
+
+test('the bin shebang stops Node from intercepting --env-file', () => {
+  assert.equal(readFileSync(BIN, 'utf8').split('\n')[0], '#!/usr/bin/env -S node --');
+  assert.ok(statSync(BIN).mode & 0o100);
+});
+
+test('a missing --env-file is config_invalid JSON from a real spawn (both forms)', () => {
+  for (const flag of [['--env-file', '/nonexistent/file'], ['--env-file=/nonexistent/file']]) {
+    const r = spawnSync(process.execPath, ['--', BIN, 'status', ...flag], { encoding: 'utf8', input: '',
+      env: { PATH: process.env.PATH } });
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    assert.equal(JSON.parse(r.stderr).error.code, 'config_invalid');
   }
 });
 

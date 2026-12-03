@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, statSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { getMeta } from '../../src/store/db.js';
+import { getMeta, setMeta } from '../../src/store/db.js';
 import { raiseFault, activeFaults } from '../../src/store/faults.js';
 import { recordMessage } from '../../src/store/messages.js';
 import { markFailed } from '../../src/store/events.js';
@@ -69,7 +69,7 @@ test('resolve clears an attention fault and rejects anything else', async () => 
 });
 
 test('doctor reports config, chrome, tab and masked engine health; never the webhook key', async () => {
-  const t = cliCtx();
+  const t = cliCtx({ alive: false });
   t.engine.attached = true;
   const { output, exitCode } = await doctor({ ...t.base, args: [] });
   assert.equal(exitCode, 0);
@@ -88,7 +88,7 @@ test('doctor reports config, chrome, tab and masked engine health; never the web
 });
 
 test('doctor --probe adds the probe report; problems exit 1', async () => {
-  const t = cliCtx();
+  const t = cliCtx({ alive: false });
   t.engine.attached = true;
   const r = await doctor({ ...t.base, args: ['--probe'] });
   assert.equal(r.output.probe.engine, 'whatsapp_web');
@@ -131,4 +131,39 @@ test('watch exits 143 on SIGTERM and needs a webhook config', async () => {
   await assert.rejects(watch({ ...t.base, config: { ...t.base.config, webhookKey: undefined }, args: [] }),
     e => e.code === 'config_missing');
   await assert.rejects(watch({ ...t.base, args: ['x'] }), e => e.code === 'usage');
+});
+
+test('doctor attaches (read-only) when no watcher runs, so login, version and listener show', async () => {
+  const t = cliCtx({ alive: false });
+  const { output, exitCode } = await doctor({ ...t.base, args: [] });
+  assert.equal(t.engine.calls.attach, 1);
+  assert.equal(t.engine.sends.length, 0);
+  assert.equal(t.engine.calls.close, 1);
+  assert.equal(exitCode, 0);
+  assert.equal(output.engine.listener, 'store');
+  assert.equal(output.engine.version, '2.3000.0');
+  assert.equal(output.engine.account.id, '***9000');
+  assert.equal(output.engine.source, undefined);
+});
+
+test('doctor does not attach while a watcher is alive; it reads the watcher snapshot', async () => {
+  const t = cliCtx();
+  setMeta(t.db, 'health', JSON.stringify({ session: 'WORKING', chrome: 'ok', tab: 'ok', login: 'logged_in',
+    listener: 'store', version: '2.3000.9', account: { id: '1999000@c.us', phone: '1999000' } }));
+  const { output, exitCode } = await doctor({ ...t.base, args: [] });
+  assert.equal(t.engine.calls.attach, 0);
+  assert.equal(exitCode, 0);
+  assert.equal(output.watcher.alive, true);
+  assert.equal(output.engine.version, '2.3000.9');
+  assert.equal(output.engine.login, 'logged_in');
+  assert.equal(output.engine.account.phone, '***9000');
+  assert.ok(!JSON.stringify(output).includes('1999000'));
+});
+
+test('doctor reports a failed attach as a problem', async () => {
+  const t = cliCtx({ alive: false });
+  t.engine.attachFault = 'listener_unavailable';
+  const { output, exitCode } = await doctor({ ...t.base, args: [] });
+  assert.equal(exitCode, 1);
+  assert.match(output.problems.join(' '), /listener_unavailable/);
 });
