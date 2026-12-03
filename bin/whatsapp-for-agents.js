@@ -8,6 +8,7 @@ const help = `Usage: whatsapp-for-agents [--env-file FILE] COMMAND
   web-init [FILE]      Create a private browser config.
   web-list             List chat IDs in open WhatsApp Web tabs.
   web-doctor           Report browser compatibility without opening chats or sending.
+  web-unread           List unread chats with masked, verified IDs.
   web-watch            Watch approved open chats and wake Grok Bot.
   web-read ID          Read the exact incoming message for an event.
   web-reply ID         Reply with UTF-8 text from standard input.
@@ -70,7 +71,7 @@ WHATSAPP_WEB_CHATS=
     }
     return;
   }
-  const webCommands = ['web-list', 'web-doctor', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve', 'web-complete', 'web-approve'];
+  const webCommands = ['web-list', 'web-doctor', 'web-unread', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve', 'web-complete', 'web-approve'];
   if (webCommands.includes(command)) {
     const approved = command === 'web-reply' && args[2] === '--approved-by-owner';
     const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete', 'web-approve'].includes(command);

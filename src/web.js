@@ -166,11 +166,11 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Set WHATSAPP_WEB_PORT to the Chrome debugging port.');
   const config = webConfig(env);
   const allowed = (chat) => !config.ignore.has(chat) && (config.scope === 'all' || config.allowed.has(chat));
-  if (config.scope === 'listed' && !['web-list', 'web-status', 'web-doctor'].includes(command) && config.allowed.size === 0) {
+  if (config.scope === 'listed' && !['web-list', 'web-status', 'web-doctor', 'web-unread'].includes(command) && config.allowed.size === 0) {
     throw new Error('Use web-list, then set WHATSAPP_WEB_CHATS to the approved chat IDs.');
   }
   const path = env.WHATSAPP_WEB_DB ?? '.whatsapp-for-agents/web.sqlite';
-  if (command === 'web-doctor') {
+  if (command === 'web-doctor' || command === 'web-unread') {
     let pages;
     try {
       pages = await targets(port);
@@ -178,15 +178,28 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
       console.log(JSON.stringify({ chrome: 'unavailable', tabs: [] }, null, 2));
       return;
     }
-    const mask = id => id.replace(/^[^@]+/, name => `***${name.slice(-4)}`);
+    const mask = id => id.replace(/^[^@]+/, name => `***${name.slice(Math.max(1, name.length - 4))}`);
     const tabs = await Promise.all(pages.map(async (target) => {
       try {
         return await withPage(target, async (page) => {
           const list = await page.chatList();
+          const login = { loggedIn: list?.fault === 'logged_out' ? false : list?.rows ? true : null,
+            fault: list?.fault ?? null };
+          if (command === 'web-unread') {
+            if (!login.loggedIn) return { ...login, unreadSource: null, chats: [] };
+            const store = await page.unreadChats();
+            const rows = list.rows.filter(row => row.unread > 0);
+            const chats = new Map(rows.filter(row => row.chat).map(row => [row.chat, row.unread]));
+            for (const { id, count } of store?.unread ?? []) chats.set(id, count);
+            return { ...login, unreadSource: store?.unreadSource ?? null,
+              storeLoaderPaths: store?.loaderPaths ?? {}, moduleRegistryPresent: !!store?.moduleRegistryPresent,
+              visibleUnreadRows: rows.length, visibleUnreadRowsWithoutIds: rows.filter(row => !row.chat).length,
+              storeUnreadWithoutIds: store?.unresolvedUnread ?? 0,
+              chats: [...chats].map(([id, count]) => ({ chatId: mask(id), unreadCount: count > 0 ? count : null })) };
+          }
           const snapshot = await page.snapshot({ fresh: true, readOnly: true });
           const identities = list?.rows?.flatMap(row => row.chat ? [row.chat] : []) ?? [];
-          return { loggedIn: list?.fault === 'logged_out' ? false : list?.rows ? true : null,
-            fault: list?.fault ?? null, rows: list?.rowCount ?? 0, rowsWithIds: identities.length,
+          return { ...login, rows: list?.rowCount ?? 0, rowsWithIds: identities.length,
             rowIdSamples: identities.slice(0, 5).map(mask),
             verifiedIdSamples: snapshot?.chat ? [mask(snapshot.chat)] : [],
             bubbleIdFormat: snapshot?.idFormat ?? 'none', renderedBubbles: snapshot?.renderedBubbles ?? 0,
@@ -194,7 +207,9 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
             usableMessageIds: snapshot?.messages?.length ?? 0, messageSource: snapshot?.messageSource ?? null,
             currentChatVerified: !!snapshot?.chat, identitySource: snapshot?.identitySource ?? null,
             lastVerifiedSource: snapshot?.lastVerifiedSource ?? null, identityEvidence: snapshot?.identityEvidence ?? {},
-            storeAvailable: !!snapshot?.storeAvailable, navigationHint: !!snapshot?.navigationHint,
+            storeAvailable: !!snapshot?.storeAvailable, storeLoaderPaths: snapshot?.storeLoaderPaths ?? {},
+            storeActiveSource: snapshot?.storeActiveSource ?? null, moduleRegistryPresent: !!snapshot?.moduleRegistryPresent,
+            navigationHint: !!snapshot?.navigationHint,
             contactPaneVisible: !!snapshot?.contactOpen };
         });
       } catch {

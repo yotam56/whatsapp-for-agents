@@ -75,6 +75,44 @@ test('an exposed active chat can supply identity and message IDs without DOM IDs
   assert.equal(unverified.chat, undefined, 'a URL cannot verify the selected chat');
 });
 
+test('named collections identify the active chat and list unread chats without opening them', () => {
+  const id = 'fixture-active@lid';
+  const chatModel = { id: { $1: id }, active: true, unreadCount: 0, lastReceivedKey: { $1: 'fixture-key' } };
+  const message = { id: { id: 'fixture-message', remote: chatModel.id, fromMe: false }, type: 'chat', body: 'fixture' };
+  const other = { id: { _serialized: 'fixture-unread@g.us' }, unreadCount: 2 };
+  const window = {
+    __d() { assert.fail('module registration must never be invoked'); },
+    require(name) {
+      assert.equal(this, window);
+      assert.equal(name, 'WAWebCollections');
+      return { Chat: { getModelsArray: () => [chatModel, other, { unreadCount: 1 }] },
+        Msg: { get: key => key === 'fixture-key' ? message : undefined } };
+    },
+  };
+  const inspect = (readMessages, readUnread) => runInNewContext(
+    `(${readActiveStore.toString()})(${readMessages}, ${readUnread})`, { window },
+  );
+  const result = inspect(true, false);
+  assert.equal(result.chat, id);
+  assert.equal(result.activeSource, 'require.WAWebCollections');
+  assert.equal(result.loaderPaths['require.WAWebCollections'], 'loaded');
+  assert.equal(result.moduleRegistryPresent, true);
+  assert.equal(result.messages[0].id, 'fixture-message');
+  message.id.remote = other.id;
+  assert.equal(inspect(true, false).messages.length, 0, 'global collection results must match the verified chat');
+  const unread = inspect(false, true);
+  assert.equal(unread.unreadSource, 'require.WAWebCollections');
+  assert.equal(unread.unresolvedUnread, 1);
+  assert.equal(JSON.stringify(unread.unread), JSON.stringify([{ id: 'fixture-unread@g.us', count: 2 }]));
+  other.active = true;
+  assert.equal(inspect(true, false).conflict, true);
+  window.require = () => { throw new Error('private page error'); };
+  const unavailable = inspect(true, false);
+  assert.equal(unavailable.loaderPaths['require.WAWebCollections'], 'failed');
+  assert.equal(unavailable.chat, null);
+  assert.doesNotMatch(JSON.stringify(unavailable), /private page error/);
+});
+
 test('existing inbox keeps reply state and reports timing only for measured events', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'wa-web-timing-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
