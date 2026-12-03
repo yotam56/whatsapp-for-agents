@@ -111,6 +111,7 @@ test('watch scope surfaces logout and records socket observations', async () => 
   const page = { socketHealth: async () => ({ socketState: 'UNPAIRED' }) };
   const deps = { config: { scope: 'listed', allowed: new Set([chat]) }, allowed: () => true,
     targets: async () => [{}], withPage: async (_, work) => work(page),
+    withBrowserLock: async (_, work) => { await work(); return true; },
     scanListed: async () => ({ fault: 'logged_out' }), clock: () => 1000, relaunch() {},
     recordSocket: observations => written.push(...observations),
   };

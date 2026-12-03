@@ -361,7 +361,7 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
   };
   const fromStore = !messages.length && (store.chat === chat || store.chat === lid) && store.messages?.length > 0;
   const marker = options.token ?? (anchorStillPresent && remembered.chat === chat ? remembered.token : null);
-  const viewAnchor = messages.at(-1)?.node ?? (fromStore ? header : null);
+  const viewAnchor = messages.at(-1)?.node ?? header;
   if (options.token && header && viewAnchor && !options.readOnly) {
     window.__waBridgeVerifiedChat = {
       chat, header, main, selectedRow, anchor: viewAnchor, headerText: header.innerText, token: options.token,
@@ -617,15 +617,19 @@ export async function withPage(target, work, { activate = false } = {}) {
   }
 }
 
-export async function sendReply(page, incoming, text, markSending, deadline = Infinity) {
-  const expected = JSON.stringify(incoming.id);
+export function sendReply(page, incoming, text, markSending, deadline = Infinity) {
+  return sendVerifiedMessage(page, incoming.chat, text, markSending, { incomingId: incoming.id, deadline });
+}
+
+export async function sendVerifiedMessage(page, chat, text, markSending, { incomingId = null, deadline = Infinity } = {}) {
+  const expected = JSON.stringify(incomingId);
   const draft = normalizeComposerText(text);
   if (!draft) return 'blocked';
   let before = await page.snapshot({ fresh: true });
-  if (before?.chat !== incoming.chat || !before.messages.some(message => message.id === incoming.id && !message.outgoing)) {
+  if (before?.chat !== chat || (incomingId && !before.messages.some(message => message.id === incomingId && !message.outgoing))) {
     throw new ChatVerificationError('The original incoming message must be visible in the verified chat.');
   }
-  if (before.idFormat && !before.token) throw new ChatVerificationError('Could not bind verified identity to this browser view.');
+  if ((before.idFormat || !incomingId) && !before.token) throw new ChatVerificationError('Could not bind verified identity to this browser view.');
   const previous = new Set(before.messages.map(message => message.id));
   const inspect = (action) => `(() => {
     if (location.origin !== 'https://web.whatsapp.com') return null;
@@ -635,7 +639,7 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
     const header = main.querySelector('header');
     const headerChat = header?.getAttribute('data-chat-id') || header?.getAttribute('data-jid');
     const alias = ${JSON.stringify(before.contactAlias ?? null)};
-    if (headerChat && headerChat.replace(/@s\\.whatsapp\\.net$/i, '@c.us') !== ${JSON.stringify(incoming.chat)} &&
+    if (headerChat && headerChat.replace(/@s\\.whatsapp\\.net$/i, '@c.us') !== ${JSON.stringify(chat)} &&
       headerChat !== alias?.lid) return null;
     const token = ${JSON.stringify(before.token ?? null)};
     const nodeId = node => node?.getAttribute('data-id') || node?.getAttribute('data-message-id') ||
@@ -647,7 +651,10 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
         !verified.anchor?.isConnected || !main.contains(verified.anchor) ||
         nodeId(verified.anchor) !== verified.anchorId ||
         (verified.selectedRow && verified.selectedRow !== selectedRow) ||
-        verified.headerText !== header?.innerText || verified.chat !== ${JSON.stringify(incoming.chat)}) return null;
+        verified.chat !== ${JSON.stringify(chat)}) return null;
+      const current = (${readPage.toString()})(null, { fresh: true, readOnly: true }, ${readActiveStore.toString()});
+      if (current?.chat !== ${JSON.stringify(chat)}) return null;
+      if (!${expected} && !['renderer_id', 'header', 'active_store'].includes(current.identitySource)) return null;
     }
     const message = Array.from(main.querySelectorAll('[data-id], [data-message-id], [data-msg-id], .message-in[id]')).find(node =>
       nodeId(node) === ${expected} && (node.closest('.message-in') || node.querySelector('.message-in')));
@@ -655,55 +662,73 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
     const store = (storeChat || alias) && (${readActiveStore.toString()})(!!storeChat, false, alias?.lid);
     if ((storeChat && store.chat !== storeChat) || (alias && store.contactAlias?.pn !== alias.pn)) return null;
     const storeMessage = store && store.chat === storeChat && store.messages.some(message => message.id === ${expected} && !message.outgoing);
-    if (!message && !storeMessage) return null;
+    if (${expected} && !message && !storeMessage) return null;
     const { composer, button, sendEnabled } = (${replyControls.toString()})(main);
-    if (!composer || Date.now() >= ${deadline}) return false;
+    if (!composer) return false;
     const normalize = ${normalizeComposerText.toString()};
-    const ready = () => sendEnabled && normalize(composer.innerText) === ${JSON.stringify(draft)};
+    const ready = () => Date.now() < ${deadline} && sendEnabled && normalize(composer.innerText) === ${JSON.stringify(draft)};
     ${action}
   })()`;
-  const focused = await page.evaluate(inspect(`
-    if (normalize(composer.innerText)) return false;
+  const inserted = await page.evaluate(inspect(`
+    if (Date.now() >= ${deadline} || normalize(composer.innerText)) return false;
     composer.focus();
-    return document.activeElement === composer && composer.isConnected && (!message || message.isConnected);
+    if (document.activeElement !== composer || !composer.isConnected || (message && !message.isConnected)) return false;
+    document.execCommand('insertText', false, ${JSON.stringify(text)});
+    return normalize(composer.innerText) === ${JSON.stringify(draft)};
   `));
-  if (focused === null) throw new ChatVerificationError('Chat verification expired before typing.');
-  if (!focused) return 'blocked';
+  if (inserted === null) throw new ChatVerificationError('Chat verification expired before typing.');
+  if (!inserted) return 'blocked';
+  let clicked = false;
+  let clickUncertain = false;
   try {
-    await page.call('Input.insertText', { text });
-  } catch {
-    return 'blocked';
-  }
-  if (before.contactAlias || before.idFormat === 'bare' || before.idFormat === 'mixed' || before.messageSource === 'active_store') {
-    const lid = before.contactAlias?.lid;
-    before = await page.snapshot({ fresh: true });
-    if (before?.chat !== incoming.chat || !before.token || (lid && before.contactAlias?.lid !== lid)) {
-      throw new ChatVerificationError('Chat identity changed before sending.');
+    if (before.contactAlias || before.idFormat === 'bare' || before.idFormat === 'mixed' || before.messageSource === 'active_store') {
+      const lid = before.contactAlias?.lid;
+      const refreshed = await page.snapshot({ fresh: true });
+      if (refreshed?.chat !== chat || !refreshed.token || (lid && refreshed.contactAlias?.lid !== lid)) {
+        throw new ChatVerificationError('Chat identity changed before sending.');
+      }
+      before = refreshed;
+    }
+    const readyBy = Math.min(deadline, Date.now() + 1500);
+    while (true) {
+      const ready = await page.evaluate(inspect('return ready();'));
+      if (ready === null) throw new ChatVerificationError('Chat identity changed before sending.');
+      if (ready) break;
+      if (Date.now() >= readyBy) return 'blocked';
+      await delay(75);
+    }
+    markSending();
+    clickUncertain = true;
+    clicked = await page.evaluate(inspect(`
+      if (!ready()) return false;
+      button.click();
+      return true;
+    `));
+    clickUncertain = false;
+    if (clicked === null) return 'held';
+    if (!clicked) return 'blocked';
+    for (let attempt = 0; attempt < 12; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const latest = await page.snapshot();
+      if (latest?.chat !== chat) break;
+      if (before.messageSource && latest.messageSource !== before.messageSource) continue;
+      if (latest.messages.some(message => message.outgoing && !previous.has(message.id) &&
+        typeof message.text === 'string' && normalizeComposerText(message.text) === draft)) return 'sent';
+    }
+    return 'unknown';
+  } finally {
+    if (!clicked && !clickUncertain) {
+      await page.evaluate(inspect(`
+        if (document.activeElement !== composer || normalize(composer.innerText) !== ${JSON.stringify(draft)}) return false;
+        const selection = window.getSelection();
+        if (!selection) return false;
+        const range = document.createRange();
+        range.selectNodeContents(composer);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.execCommand('delete');
+        return !normalize(composer.innerText);
+      `)).catch(() => {});
     }
   }
-  const readyBy = Math.min(deadline, Date.now() + 1500);
-  while (true) {
-    const ready = await page.evaluate(inspect('return ready();'));
-    if (ready === null) throw new ChatVerificationError('Chat identity changed before sending.');
-    if (ready) break;
-    if (Date.now() >= readyBy) return 'blocked';
-    await delay(75);
-  }
-  markSending();
-  const clicked = await page.evaluate(inspect(`
-    if (!ready()) return false;
-    button.click();
-    return true;
-  `));
-  if (clicked === null) return 'held';
-  if (!clicked) return 'blocked';
-  for (let attempt = 0; attempt < 12; attempt++) {
-    await new Promise(resolve => setTimeout(resolve, 250));
-    const latest = await page.snapshot();
-    if (latest?.chat !== incoming.chat) break;
-    if (before.messageSource && latest.messageSource !== before.messageSource) continue;
-    if (latest.messages.some(message => message.outgoing && !previous.has(message.id) &&
-      typeof message.text === 'string' && normalizeComposerText(message.text) === draft)) return 'sent';
-  }
-  return 'unknown';
 }

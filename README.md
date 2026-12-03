@@ -79,3 +79,9 @@ For a direct chat identified by `@lid`, the watcher uses the linked WhatsApp con
 To approve one event, the owner runs `web-approve EVENT_ID` with the private token on standard input. The routine then uses `web-reply EVENT_ID --approved-by-owner` for that specific event. Approvals expire after ten minutes and are consumed before a send. Keep the token outside the agent’s environment and chat transcript.
 
 Run `npm test` to verify the bridge with fixtures. [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT License](LICENSE)
+
+## Send a new message
+
+`web-send CHAT_ID` reads text from stdin. Use it for an explicit owner request to send to a verified owner chat or an allowlisted group. For a group, supply the owner token in a private file with `--approval-file FILE`. Keep the token out of chat and shell arguments. The CLI verifies the chat before typing and before clicking Send.
+
+The bridge records each send in SQLite. Repeating the same chat and text uses the same send record unless you give an explicit `--request-id ID`. Use a fresh request ID only for a separate, intentional message. Inspect `web-status` under `sends` and have the owner review held or uncertain sends before using `web-resolve ID`.

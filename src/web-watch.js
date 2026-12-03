@@ -113,7 +113,11 @@ export async function scanWatcher({ db, port, config, allowed, targets, withPage
       }));
       return locked ? fault : 'browser_lock_busy';
     }
-    const results = await Promise.allSettled(pages.map(target => watchPage(target, scanListed)));
+    let results;
+    const locked = await withBrowserLock(db, async () => {
+      results = await Promise.allSettled(pages.map(target => watchPage(target, scanListed)));
+    });
+    if (!locked) return 'browser_lock_busy';
     const scans = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
     if (!scans.length) return 'chrome_or_scan_unavailable';
     const chats = new Set(scans.flatMap(scan => scan.chat ? [scan.chat, ...scan.aliases] : []));
