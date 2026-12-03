@@ -567,6 +567,52 @@ test('loadMessages accepts the phone id for a LID-keyed chat', async () => {
   assert.deepEqual(out.messages.map(m => [m.id, m.chat.id]), [['N1', '1555000111@c.us']]);
 });
 
+test('loadMessages(phone) merges the phone chat and its linked LID chat', async () => {
+  const lid = '88001122@lid';
+  const phoneChat = chatModel('1555000111@c.us');
+  phoneChat.msgs.models.push(msg({ id: 'P1', t: T }), msg({ id: 'DUP', t: T - 5 }));
+  phoneChat.msgs.msgLoadState = { noEarlierMsgs: true };
+  const lidChat = chatModel(lid);
+  lidChat.msgs.models.push(msg({ id: 'L1', remote: lid, t: T - 10 }), msg({ id: 'DUP', remote: lid, t: T - 5 }));
+  lidChat.msgs.msgLoadState = { noEarlierMsgs: true };
+  setWindow(storeWith({ chats: [phoneChat, lidChat], contacts: [{ id: { _serialized: lid }, phoneNumber: '1555000111@c.us' }] }));
+  const out = await loadMessages('1555000111@c.us', 0, normalizeMessage, 10);
+  assert.deepEqual(out.messages.map(m => m.id), ['L1', 'DUP', 'P1']);
+  assert.ok(out.messages.every(m => m.chat.id === '1555000111@c.us'));
+  assert.equal(out.complete, true);
+  lidChat.msgs.msgLoadState = { noEarlierMsgs: false }; // the LID chat cannot reach back: not covered
+  const partial = await loadMessages('1555000111@c.us', 0, normalizeMessage, 10);
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.messages.map(m => m.id), ['L1', 'DUP', 'P1']);
+});
+
+test('listChats keeps a non-null name when merging a LID chat into its phone chat', () => {
+  const lid = '88001122@lid';
+  setWindow(storeWith({
+    chats: [chatModel('1555000111@c.us', { name: undefined, t: T - 10 }), chatModel(lid, { name: 'Contact A', t: T })],
+    contacts: [{ id: { _serialized: lid }, phoneNumber: '1555000111@c.us' }],
+  }));
+  assert.deepEqual(listChats(0), [{ id: '1555000111@c.us', name: 'Contact A', type: 'direct', lastTs: T * 1000 }]);
+});
+
+test('sendViaComposer click with contradicting DOM evidence never wipes text that is not our draft', async () => {
+  const s = sendSetup();
+  assert.equal((await sendViaComposer('1555000111@c.us', 'hi there', 'verify')).ok, true);
+  s.composer.innerText = 'hi there and owner text';
+  s.setMessageIds(['false_1555000222@c.us_X9']);
+  const out = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
+  assert.equal(out.code, 'chat_mismatch');
+  assert.equal(out.cleared, false);
+  assert.equal(s.composer.innerText, 'hi there and owner text');
+  assert.deepEqual(await sendViaComposer('1555000111@c.us', 'hi there', 'clear'), { ok: true, cleared: false });
+  assert.equal(s.composer.innerText, 'hi there and owner text');
+  s.composer.innerText = 'hi there'; // exactly our draft: removed, but still not provably cleared
+  const again = await sendViaComposer('1555000111@c.us', 'hi there', 'click');
+  assert.equal(again.cleared, false);
+  assert.equal(s.composer.innerText, '');
+  assert.equal(s.button.clicks, 0);
+});
+
 test('sendViaComposer confirm returns the new own message id with the draft body', async () => {
   const s = sendSetup();
   const chat = s.store.WAWebCollections.Chat.get('1555000111@c.us');

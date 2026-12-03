@@ -215,8 +215,13 @@ export function listChats(sinceMs) {
       if (lastTs < sinceMs) continue;
       const title = chat.formattedTitle ?? chat.name;
       const known = byId.get(id);
-      if (known) { known.lastTs = Math.max(known.lastTs, lastTs); continue; } // a LID chat and its phone chat
-      const entry = { id, name: typeof title === 'string' && title ? title : null,
+      const name = typeof title === 'string' && title ? title : null;
+      if (known) { // a LID chat and its phone chat
+        known.lastTs = Math.max(known.lastTs, lastTs);
+        known.name ??= name;
+        continue;
+      }
+      const entry = { id, name,
         type: id.endsWith('@g.us') ? 'group' : 'direct', lastTs };
       byId.set(id, entry);
       out.push(entry);
@@ -252,49 +257,68 @@ export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
         return pn && (!contactId || contactId === lid || contactId === pn) ? pn : null;
       } catch { return null; }
     };
-    // Chat.get, or for a phone id the single LID chat linked to it (spec 6.4: same chat).
-    let chat = null;
+    // The chat itself plus, for a phone id, every LID chat linked to it: spec 6.4 treats them as
+    // one chat, and the store may hold both. Each is loaded separately; coverage needs all of them.
+    const chats = [];
     try {
-      chat = collections?.Chat?.get?.(chatId) ?? null;
-      if (!chat && isPn(chatId)) {
+      const direct = collections?.Chat?.get?.(chatId) ?? null;
+      if (direct) chats.push(direct);
+      if (isPn(chatId)) {
         const all = collections?.Chat?.getModelsArray?.() ?? collections?.Chat?.models;
-        const linked = (Array.isArray(all) ? all : []).filter(c => {
+        for (const c of Array.isArray(all) ? all : []) {
           const id = jid(c?.id);
-          return id?.endsWith('@lid') && linkedPhone(id) === chatId;
-        });
-        chat = linked.length === 1 ? linked[0] : null;
+          if (c !== direct && id?.endsWith('@lid') && linkedPhone(id) === chatId) chats.push(c);
+        }
       }
-    } catch { chat = null; }
-    if (!chat) return { messages: [], complete: false, reason: 'chat_not_found' };
-    const modelsOf = () => {
-      const models = chat.msgs?.getModelsArray?.() ?? chat.msgs?.models;
-      return Array.isArray(models) ? models : [];
-    };
-    const oldest = () => {
-      let min = Infinity;
-      for (const model of modelsOf()) {
-        const t = Number(model?.t);
-        if (Number.isFinite(t) && t > 0 && t * 1000 < min) min = t * 1000;
-      }
-      return min;
-    };
-    const noEarlier = () => chat.msgs?.msgLoadState?.noEarlierMsgs === true;
-    const covered = () => oldest() <= sinceMs || noEarlier();
+    } catch { /* checked below */ }
+    if (!chats.length) return { messages: [], complete: false, reason: 'chat_not_found' };
     let loader = null;
     try { loader = window.require('WAWebChatLoadMessages')?.loadEarlierMsgs; } catch { loader = null; }
+    const loadOne = async chat => {
+      const modelsOf = () => {
+        const models = chat.msgs?.getModelsArray?.() ?? chat.msgs?.models;
+        return Array.isArray(models) ? models : [];
+      };
+      const oldest = () => {
+        let min = Infinity;
+        for (const model of modelsOf()) {
+          const t = Number(model?.t);
+          if (Number.isFinite(t) && t > 0 && t * 1000 < min) min = t * 1000;
+        }
+        return min;
+      };
+      const noEarlier = () => chat.msgs?.msgLoadState?.noEarlierMsgs === true;
+      const covered = () => oldest() <= sinceMs || noEarlier();
+      let calls = 0;
+      while (!covered() && calls < (maxCalls || 10) && typeof loader === 'function') {
+        calls++;
+        const before = modelsOf().length;
+        try { await loader(chat, chat.msgs); } catch { break; }
+        if (!covered() && modelsOf().length === before) break;
+      }
+      return { models: modelsOf(), complete: covered(), calls };
+    };
+    let complete = true;
     let calls = 0;
-    while (!covered() && calls < (maxCalls || 10) && typeof loader === 'function') {
-      calls++;
-      const before = modelsOf().length;
-      try { await loader(chat, chat.msgs); } catch { break; }
-      if (!covered() && modelsOf().length === before) break;
+    const seen = new Set();
+    const models = [];
+    for (const chat of chats) {
+      const loaded = await loadOne(chat);
+      complete = complete && loaded.complete;
+      calls += loaded.calls;
+      for (const model of loaded.models) {
+        const t = Number(model?.t);
+        const id = model?.id?.id;
+        if (!Number.isFinite(t) || t * 1000 < sinceMs || (typeof id === 'string' && seen.has(id))) continue;
+        if (typeof id === 'string') seen.add(id);
+        models.push(model);
+      }
     }
-    const messages = modelsOf()
-      .filter(model => Number.isFinite(Number(model?.t)) && Number(model.t) * 1000 >= sinceMs)
+    const messages = models
       .sort((a, b) => Number(a.t) - Number(b.t))
       .map(model => { try { return normalize(model); } catch { return null; } })
       .filter(Boolean);
-    return { messages, complete: covered(), calls };
+    return { messages, complete, calls };
   } catch {
     return { messages: [], complete: false, reason: 'load_failed' };
   }
@@ -540,12 +564,13 @@ export async function sendViaComposer(chatId, draft, phase, options) {
       } catch { /* checked by the caller */ }
     };
     // Remove our draft. `true` only when the composer is provably the target chat's (store active
-    // chat is the target and the nodes are the ones verify anchored) and is now empty. Otherwise
+    // chat is the target, the nodes are the ones verify anchored, no DOM evidence names another
+    // chat) and is now empty. Otherwise
     // WhatsApp may still keep our draft in the target chat, so report false; visible text that is
     // exactly our draft is still removed, and any other text (an owner's draft) is never touched.
     const clear = () => {
       const { main, composer } = controls();
-      if (composer && sameChat(activeChatId(), chatId) && anchored(main, composer)) {
+      if (composer && sameChat(activeChatId(), chatId) && anchored(main, composer) && !domContradicts(main)) {
         if (textOf(composer)) wipe(composer);
         return !textOf(controls().composer);
       }
