@@ -6,7 +6,7 @@ import { grokBotSender, notificationFrom } from '../src/grokbot.js';
 const help = `Usage: whatsapp-for-agents [--env-file FILE] COMMAND
 
   web-init [FILE]      Create a private browser config.
-  web-list             List chat IDs in open WhatsApp Web tabs.
+  web-list [--raw]     List chat IDs in open tabs. Group IDs are masked by default.
   web-doctor           Report browser compatibility without opening chats or sending.
   web-unread           List unread chats with masked, verified IDs.
   web-watch            Watch approved open chats and wake Grok Bot.
@@ -60,6 +60,7 @@ WHATSAPP_WEB_SCOPE=listed
 WHATSAPP_WEB_CHATS=
 # WHATSAPP_WEB_OWNERS=
 # WHATSAPP_WEB_REPLY_POLICY=owners
+# WHATSAPP_WEB_REPLY_ALLOW=
 # WHATSAPP_WEB_IGNORE=
 # WHATSAPP_WEB_NO_REPLY=
 # WHATSAPP_WEB_APPROVAL_HASH=
@@ -73,9 +74,10 @@ WHATSAPP_WEB_CHATS=
   }
   const webCommands = ['web-list', 'web-doctor', 'web-unread', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve', 'web-complete', 'web-approve'];
   if (webCommands.includes(command)) {
+    const raw = command === 'web-list' && id === '--raw';
     const approved = command === 'web-reply' && args[2] === '--approved-by-owner';
     const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete', 'web-approve'].includes(command);
-    if (args.length !== (approved ? 3 : needsId ? 2 : 1)) throw new Error('Invalid browser command arguments.');
+    if (args.length !== (approved ? 3 : needsId || raw ? 2 : 1)) throw new Error('Invalid browser command arguments.');
     const { runWeb } = await import('../src/web.js');
     await runWeb(command, id, process.env, configuredSender, async () => {
       if (stdin.isTTY) throw new Error('Pipe a reply to standard input.');
@@ -88,7 +90,7 @@ WHATSAPP_WEB_CHATS=
       reply = reply.replace(/\r\n/g, '\n').trim();
       if (!reply) throw new Error('Reply text is empty.');
       return reply;
-    }, approved);
+    }, approved, { raw });
     return;
   }
   if (command === 'serve' && args.length === 1) {

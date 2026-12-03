@@ -103,7 +103,7 @@ export function readActiveStore(readMessages = true, readUnread = false, lidHint
   }
   if (chats.size !== 1) return { ...result, contactAlias };
   let models = [];
-  if (readMessages) {
+  if (readMessages || chat.endsWith('@g.us')) {
     try {
       models = modelsOf(active.msgs)?.slice(-100) ?? [];
       if (!models.length) {
@@ -116,6 +116,17 @@ export function readActiveStore(readMessages = true, readUnread = false, lidHint
       // Keep identity evidence even if the exposed message collection is incompatible.
     }
   }
+  const group = chat.endsWith('@g.us');
+  const groupName = group ? active.formattedTitle ?? active.name ?? null : null;
+  const ownIds = new Set();
+  if (group) {
+    try {
+      const me = window.require('WAWebUserPrefsMeUser');
+      for (const id of [me?.getMaybeMePnUser?.(), me?.getMaybeMeLidUser?.()].map(jid).filter(Boolean)) ownIds.add(id);
+    } catch {
+      // This build does not expose the logged-in account IDs.
+    }
+  }
   const messages = models.flatMap(model => {
     const key = model?.id;
     const id = key?.id;
@@ -123,12 +134,32 @@ export function readActiveStore(readMessages = true, readUnread = false, lidHint
     if (jid(key?.remote) !== chat || typeof outgoing !== 'boolean' || typeof id !== 'string' || !/^[a-z0-9_.:@-]+$/i.test(id)) return [];
     const text = typeof model.body === 'string' && model.type === 'chat' ? model.body : null;
     const mediaType = ['image', 'video', 'audio', 'document', 'ptt'].includes(model.type) ? model.type : null;
-    return [{ id, chat, outgoing, text, senderId: chat.endsWith('@g.us') ? jid(key.participant ?? model.author) : outgoing ? null : chat,
-      senderName: null, timestamp: Number.isFinite(model.t) && model.t > 0 && model.t < 253402300800
-        ? new Date(model.t * 1000).toISOString() : null, mediaType,
-      caption: mediaType && typeof model.caption === 'string' ? model.caption : null }];
+    const senderId = group ? jid(key.participant ?? model.author) : outgoing ? null : chat;
+    let senderName = null;
+    let senderPhone = null;
+    if (group) {
+      if (/^[1-9]\d{5,14}@c\.us$/.test(senderId ?? '')) senderPhone = senderId.split('@')[0];
+      try {
+        const contact = senderId && named?.Contact?.get?.(senderId);
+        const fields = [jid(contact?.phoneNumber), jid(contact?.__x_phoneNumber)].filter(Boolean);
+        if (senderId?.endsWith('@lid') && fields.length && fields.every(field => field === fields[0]) &&
+          /^[1-9]\d{5,14}@c\.us$/.test(fields[0]) && (!jid(contact?.id) || jid(contact.id) === senderId)) {
+          senderPhone = fields[0].split('@')[0];
+        }
+        senderName = contact?.name ?? contact?.pushname ?? model.notifyName ?? null;
+      } catch {
+        // Display metadata is optional.
+      }
+    }
+    const quote = jid(model.quotedParticipant ?? model.quotedMsg?.id?.participant);
+    return [{ id, chat, outgoing, text, senderId, senderName, timestamp: Number.isFinite(model.t) && model.t > 0 && model.t < 253402300800
+      ? new Date(model.t * 1000).toISOString() : null, mediaType,
+      caption: mediaType && typeof model.caption === 'string' ? model.caption : null,
+      ...(group ? { senderPhone, groupName,
+        mentionedMe: ownIds.size ? Array.isArray(model.mentionedJidList) && model.mentionedJidList.some(value => ownIds.has(jid(value))) : null,
+        quotesMe: ownIds.size ? ownIds.has(quote) : null } : {}) }];
   });
-  return { ...result, chat, activeSource, messages, contactAlias };
+  return { ...result, chat, activeSource, messages, contactAlias, groupName };
 }
 
 function normalizeComposerText(text) {
@@ -242,7 +273,9 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
     if (!bubble) return [];
     const outgoing = bubble.classList.contains('message-out') ? true : bubble.classList.contains('message-in') ? false : null;
     if (outgoing === null || (parts && outgoing !== (parts[1] === 'true'))) return [];
-    const text = bubble.querySelector('.selectable-text.copyable-text,.selectable-text,[data-testid="msg-text"]')?.innerText;
+    const quoteSelector = '[data-testid="quoted-message"], [data-testid="quoted-message-preview"], [data-testid="quoted-msg"]';
+    const text = [...(bubble.querySelectorAll?.('.selectable-text.copyable-text,.selectable-text,[data-testid="msg-text"]') ?? [])]
+      .find(item => !item.closest(quoteSelector))?.innerText;
     const declaredSender = node.getAttribute('data-sender-jid') || bubble.getAttribute('data-sender-jid');
     const actor = parts?.[3].split('_').at(-1);
     const author = bubble.querySelector('[data-testid="message-author"], [data-testid="author"]');
@@ -252,7 +285,8 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
       /^[a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid)$/i.test(value || '')) ?? null;
     const details = bubble.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text');
     const senderName = details?.match(/^\[[^\]]+\]\s*(.*?):\s*$/)?.[1] ?? null;
-    const media = bubble.querySelector('video, audio, img, [data-testid="document-thumb"]');
+    const media = [...(bubble.querySelectorAll?.('video, audio, img, [data-testid="document-thumb"]') ?? [])]
+      .find(item => !item.closest(`${quoteSelector}, .selectable-text`));
     const mediaType = media?.matches('video') ? 'video' : media?.matches('audio') ? 'audio'
       : media?.matches('img') ? 'image' : media ? 'document' : null;
     const timestamp = bubble.querySelector('time[datetime]')?.getAttribute('datetime') ?? null;
@@ -268,7 +302,7 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
   const idFormat = messages.length === 0 ? 'none' : messages.every(message => message.chat) ? 'prefixed'
     : messages.some(message => message.chat) ? 'mixed' : 'bare';
   const renderedLids = distinct([...headerIds, ...bubbleChats].filter(id => id.endsWith('@lid')));
-  const store = readStore(!messages.length, false, renderedLids.length === 1 ? renderedLids[0] : null);
+  const store = readStore(!messages.length || [...groups, ...bubbleChats].some(id => id.endsWith('@g.us')), false, renderedLids.length === 1 ? renderedLids[0] : null);
   const selectedNavigation = !!navigation && !!selectedRow &&
     selectedRow.closest('[role="row"], [data-testid="cell-frame-container"]') === navigation.row;
   const viewChanged = !!navigation &&
@@ -311,6 +345,20 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
   const identitySource = structured && (structured === chat || structured === lid)
     ? evidence(header).map(normalize).includes(structured) || phones(header).includes(structured) ? 'header' : 'contact_info'
     : bubbleChats[0] ? 'renderer_id' : store.chat ? 'active_store' : 'verified_view';
+  const groupName = chat.endsWith('@g.us') ? store.groupName ??
+    header?.querySelector?.('[data-testid="conversation-info-header-chat-title"]')?.innerText ?? null : null;
+  const groupModels = new Map((store.chat === chat && chat.endsWith('@g.us') ? store.messages : [])
+    .map(message => [message.id, message]));
+  const enrich = message => {
+    if (!chat.endsWith('@g.us')) return {};
+    const bare = message.id.replace(/^(?:true|false)_[^_]+_/, '').replace(/_[a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid)$/i, '');
+    const match = groupModels.get(bare);
+    if (match && match.outgoing === message.outgoing && (!message.senderId || !match.senderId || message.senderId === match.senderId)) {
+      return { ...match, id: message.id, senderName: match.senderName ?? message.senderName, text: match.text ?? message.text };
+    }
+    return { groupName, senderPhone: /^[1-9]\d{5,14}@c\.us$/.test(message.senderId ?? '') ? message.senderId.split('@')[0] : null,
+      mentionedMe: null, quotesMe: null };
+  };
   const fromStore = !messages.length && (store.chat === chat || store.chat === lid) && store.messages?.length > 0;
   const marker = options.token ?? (anchorStillPresent && remembered.chat === chat ? remembered.token : null);
   const viewAnchor = messages.at(-1)?.node ?? (fromStore ? header : null);
@@ -321,14 +369,15 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
     };
   }
   return {
-    ...structure, chat, token: marker, identitySource, contactAlias: alias,
+    ...structure, chat, token: marker, identitySource, contactAlias: alias, groupName,
     messageSource: fromStore ? 'active_store' : messages.length ? 'renderer' : null,
     messages: fromStore ? store.messages.map(message => ({
       ...message, chat, senderId: !message.outgoing && !chat.endsWith('@g.us') ? chat : message.senderId,
-    })) : messages.map(({ node, ...message }) => ({
-      ...message, chat,
-      senderId: !message.outgoing && !chat.endsWith('@g.us') ? chat : message.senderId,
-    })),
+    })) : messages.map(({ node, ...message }) => {
+      const context = enrich(message);
+      return { ...message, ...context, chat,
+        senderId: !message.outgoing && !chat.endsWith('@g.us') ? chat : message.senderId ?? context.senderId ?? null };
+    }),
   };
 }
 

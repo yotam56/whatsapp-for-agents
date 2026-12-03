@@ -237,7 +237,7 @@ export function claimDelivery(db) {
   `).get(Date.now(), Date.now());
 }
 
-export async function runWeb(command, id, env, sender, readText, ownerApproved = false) {
+export async function runWeb(command, id, env, sender, readText, ownerApproved = false, { raw = false } = {}) {
   const port = Number(env.WHATSAPP_WEB_PORT ?? '9222');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Set WHATSAPP_WEB_PORT to the Chrome debugging port.');
   const config = webConfig(env);
@@ -300,7 +300,7 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
     const available = await targets(port);
     await Promise.all(available.map(target => withPage(target, async (page) => {
       const snapshot = await page.snapshot();
-      if (snapshot?.chat) console.log(snapshot.chat);
+      if (snapshot?.chat) console.log(!raw && snapshot.chat.endsWith('@g.us') ? mask(snapshot.chat) : snapshot.chat);
     })));
     return;
   }
@@ -507,7 +507,7 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
                 !rememberContactAlias(db, snapshot) || !allowed(snapshot.chat)) return false;
               const chat = snapshot.chat;
               const aliases = linkedLids(db, chat);
-              if (command === 'web-reply' && !mayReply(config, chat, approved, aliases)) {
+              if (command === 'web-reply' && !mayReply(config, chat, approved, aliases, snapshot.identitySource)) {
                 policyDenied = true;
                 return false;
               }
@@ -517,8 +517,9 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
                 const latest = canonicalMessages.at(-1);
                 console.log(JSON.stringify({ id, chatId: chat, ...chatAccess(config, chat),
                   senderId: latest.senderId ?? null, senderName: latest.senderName ?? null,
-                  replyAllowed: mayReply(config, chat, false, aliases), messageIds,
-                  text: canonicalMessages.map(message => message.text).filter(Boolean).join('\n'), messages: canonicalMessages }));
+                  replyAllowed: mayReply(config, chat, false, aliases, snapshot.identitySource), messageIds,
+                  text: canonicalMessages.map(message => message.text).filter(Boolean).join('\n'),
+                  ...(chat.endsWith('@g.us') ? { groupName: snapshot.groupName ?? latest.groupName ?? null } : {}), messages: canonicalMessages }));
                 return true;
               }
               const keys = new Set(messageIds.map(messageId => messageKey(chat, messageId)));
@@ -527,7 +528,8 @@ export async function runWeb(command, id, env, sender, readText, ownerApproved =
               if (command === 'web-read') {
                 console.log(JSON.stringify({ id, chatId: chat, ...chatAccess(config, chat),
                   senderId: message.senderId ?? null, senderName: message.senderName ?? null,
-                  replyAllowed: mayReply(config, chat, false, aliases), messageIds: [message.id], text: message.text }));
+                  replyAllowed: mayReply(config, chat, false, aliases, snapshot.identitySource), messageIds: [message.id], text: message.text,
+                  ...(chat.endsWith('@g.us') ? { groupName: snapshot.groupName ?? message.groupName ?? null, messages: [message] } : {}) }));
                 return true;
               }
               mayHaveWritten = true;

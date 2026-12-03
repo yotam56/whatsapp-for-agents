@@ -20,7 +20,7 @@ export function webConfig(env) {
   }
   const approvalHash = env.WHATSAPP_WEB_APPROVAL_HASH;
   if (approvalHash && !/^[a-f\d]{64}$/i.test(approvalHash)) throw new Error('WHATSAPP_WEB_APPROVAL_HASH must be a SHA-256 hex digest.');
-  return { scope, replyPolicy, owners, approvalHash, allowed: chats(env.WHATSAPP_WEB_CHATS),
+  return { scope, replyPolicy, owners, approvalHash, replyAllow: chats(env.WHATSAPP_WEB_REPLY_ALLOW), allowed: chats(env.WHATSAPP_WEB_CHATS),
     ignore: chats(env.WHATSAPP_WEB_IGNORE), noReply: chats(env.WHATSAPP_WEB_NO_REPLY) };
 }
 
@@ -30,9 +30,14 @@ export function chatAccess(config, chat) {
   return { chatType, trusted: chatType === 'direct' && config.owners.has(phone) };
 }
 
-export function mayReply(config, chat, approved, aliases = []) {
+export function mayReply(config, chat, approved, aliases = [], identitySource) {
   if (config.replyPolicy === 'none' || [chat, ...aliases].some(id => config.ignore.has(id) || config.noReply.has(id))) return false;
-  return config.replyPolicy === 'all' || chatAccess(config, chat).trusted || approved;
+  if (config.replyPolicy === 'all' || chatAccess(config, chat).trusted || approved) return true;
+  return chat.endsWith('@g.us') && config.replyAllow.has(chat) && verifiedGroupSource(identitySource);
+}
+
+export function verifiedGroupSource(source) {
+  return ['renderer_id', 'header', 'active_store'].includes(source);
 }
 
 export function validApproval(config, token) {
