@@ -17,7 +17,8 @@ const help = `Usage: whatsapp-for-agents [--env-file FILE] COMMAND
                        Options are --request-id ID and --approval-file FILE.
   web-reply ID         Reply with UTF-8 text from standard input.
   web-approve ID       Record one owner-approved reply using an approval token on stdin.
-  web-status           Inspect recent browser events.
+  web-status           Inspect watcher health and browser events.
+  web-retry ID         Requeue a held browser webhook.
   web-complete ID      Complete an active event without replying.
   web-resolve ID       Release a reviewed event without resending.
   preview              Print a notification read from standard input.
@@ -87,6 +88,7 @@ WHATSAPP_WEB_CHATS=
 # WHATSAPP_WEB_NO_REPLY=
 # WHATSAPP_WEB_APPROVAL_HASH=
 # Required for proactive group sends authorized with --approval-file.
+# WHATSAPP_WEB_CHROME_CMD=["google-chrome","--remote-debugging-address=127.0.0.1","--remote-debugging-port=9222","https://web.whatsapp.com/"]
 `, { flag: 'wx', mode: 0o600 });
       console.log(`Created private configuration at ${path}.`);
     } catch (error) {
@@ -95,11 +97,11 @@ WHATSAPP_WEB_CHATS=
     }
     return;
   }
-  const webCommands = ['web-list', 'web-doctor', 'web-unread', 'web-watch', 'web-read', 'web-reply', 'web-send', 'web-status', 'web-resolve', 'web-complete', 'web-approve'];
+  const webCommands = ['web-list', 'web-doctor', 'web-unread', 'web-watch', 'web-read', 'web-reply', 'web-send', 'web-status', 'web-resolve', 'web-complete', 'web-approve', 'web-retry'];
   if (webCommands.includes(command)) {
     const raw = command === 'web-list' && id === '--raw';
     const approved = command === 'web-reply' && args[2] === '--approved-by-owner';
-    const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete', 'web-approve'].includes(command);
+    const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete', 'web-approve', 'web-retry'].includes(command);
     let requestId;
     let approvalFile;
     if (command === 'web-send' && id) {
