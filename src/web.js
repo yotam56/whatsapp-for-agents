@@ -5,6 +5,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { targets, withPage, sendReply } from './web-browser.js';
 import { notificationFrom } from './grokbot.js';
+import { acknowledgeRow, chatAccess, chatCandidates, installScope, mayReply, openVerifiedChat,
+  recordFault, setRuntime, validApproval, webConfig, withBrowserLock } from './web-scope.js';
 
 export function openWebInbox(path) {
   if (path !== ':memory:') {
@@ -33,6 +35,7 @@ export function openWebInbox(path) {
     const columns = new Set(db.prepare('PRAGMA table_info(web_events)').all().map(column => column.name));
     if (!columns.has('webhook_accepted_at')) db.exec('ALTER TABLE web_events ADD COLUMN webhook_accepted_at INTEGER');
     if (!columns.has('reply_verified_at')) db.exec('ALTER TABLE web_events ADD COLUMN reply_verified_at INTEGER');
+    installScope(db);
     db.exec('COMMIT');
     return db;
   } catch (error) {
@@ -55,29 +58,66 @@ export function webStatus(db) {
   });
 }
 
-export function recordSnapshot(db, snapshot, now = new Date()) {
+export function recordSnapshot(db, snapshot, now = new Date(), options = {}) {
   const seen = db.prepare('SELECT 1 FROM seen WHERE message_id = ?');
   const insert = db.prepare('INSERT OR IGNORE INTO seen VALUES (?, ?)');
   const enqueue = db.prepare('INSERT INTO web_events (id, chat, message_id, received_at) VALUES (?, ?, ?, ?)');
   db.exec('BEGIN IMMEDIATE');
+  let complete = true;
   try {
     const initialized = db.prepare('SELECT 1 FROM seen WHERE chat = ? LIMIT 1').get(snapshot.chat);
     // The last known bubble bounds the live edge. Scrolling back or loading a
     // disjoint history window must never turn old messages into new events.
     const anchor = snapshot.messages.findLastIndex(message => seen.get(message.id));
-    if (!initialized || anchor >= 0) {
+    const unread = options.unread ?? 0;
+    const fallback = options.candidate && anchor < 0
+      ? snapshot.messages.filter(message => !message.outgoing).slice(-Math.max(unread, 1)) : [];
+    const confirmedOutgoing = unread === 0 && snapshot.messages.at(-1)?.outgoing;
+    const canCatchUp = options.candidate && (!initialized || unread > 0) && !confirmedOutgoing;
+    if (options.candidate && initialized && anchor < 0 && !canCatchUp && !confirmedOutgoing) complete = false;
+    if (!initialized || anchor >= 0 || canCatchUp) {
       for (const [index, message] of snapshot.messages.entries()) {
-        if (!insert.run(message.id, snapshot.chat).changes || !initialized ||
-          index <= anchor || message.outgoing || !message.text?.trim()) continue;
+        const newMessage = anchor >= 0 ? index > anchor : canCatchUp && fallback.includes(message);
+        if (options.batch && newMessage && !message.outgoing && !message.text?.trim() && !message.mediaType) {
+          complete = false;
+          break;
+        }
+        if (!insert.run(message.id, snapshot.chat).changes || !newMessage || message.outgoing ||
+          (!message.text?.trim() && !(options.batch && message.mediaType))) continue;
+        if (options.batch) {
+          enqueueBatch(db, snapshot.chat, message, now);
+          continue;
+        }
         const id = createHash('sha256').update(message.id).digest('hex');
         enqueue.run(id, snapshot.chat, message.id, now.toISOString());
       }
     }
     db.exec('COMMIT');
+    return complete;
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+function enqueueBatch(db, chat, message, now) {
+  const batch = db.prepare(`
+    SELECT web_context.event_id, web_context.messages, web_events.received_at
+    FROM web_context JOIN web_events ON web_events.id = web_context.event_id
+    WHERE web_events.chat = ? AND web_events.delivery = 'pending' AND web_context.batch_until >= ?
+    ORDER BY web_events.seq DESC LIMIT 1
+  `).get(chat, now.getTime());
+  if (batch) {
+    const until = Math.min(Date.parse(batch.received_at) + 4000, now.getTime() + 2000);
+    db.prepare('UPDATE web_context SET messages = ?, batch_until = ? WHERE event_id = ?')
+      .run(JSON.stringify([...JSON.parse(batch.messages), message]), until, batch.event_id);
+    return;
+  }
+  const id = createHash('sha256').update(message.id).digest('hex');
+  db.prepare('INSERT INTO web_events (id, chat, message_id, received_at) VALUES (?, ?, ?, ?)')
+    .run(id, chat, message.id, now.toISOString());
+  db.prepare('INSERT INTO web_context (event_id, messages, batch_until) VALUES (?, ?, ?)')
+    .run(id, JSON.stringify([message]), now.getTime() + 2000);
 }
 
 export function claimDelivery(db) {
@@ -89,6 +129,9 @@ export function claimDelivery(db) {
       SELECT pending.seq FROM web_events AS pending
       WHERE pending.delivery = 'pending'
         AND NOT EXISTS (
+          SELECT 1 FROM web_context WHERE event_id = pending.id AND batch_until > ?
+        )
+        AND NOT EXISTS (
           SELECT 1 FROM web_events AS active WHERE active.chat = pending.chat
             AND (active.delivery = 'sending' OR (active.delivery IN ('accepted', 'held')
               AND active.reply IN ('ready', 'preparing', 'sending', 'unknown')))
@@ -96,14 +139,15 @@ export function claimDelivery(db) {
       ORDER BY pending.seq LIMIT 1
     ) AND (SELECT count(*) FROM web_events WHERE delivery = 'sending') < 4
     RETURNING id, chat, received_at AS receivedAt, attempted_at AS attemptedAt
-  `).get(Date.now());
+  `).get(Date.now(), Date.now());
 }
 
-export async function runWeb(command, id, env, sender, readText) {
+export async function runWeb(command, id, env, sender, readText, ownerApproved = false) {
   const port = Number(env.WHATSAPP_WEB_PORT ?? '9222');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Set WHATSAPP_WEB_PORT to the Chrome debugging port.');
-  const allowed = new Set((env.WHATSAPP_WEB_CHATS ?? '').split(',').map(chat => chat.trim()).filter(Boolean));
-  if (!['web-list', 'web-status'].includes(command) && allowed.size === 0) {
+  const config = webConfig(env);
+  const allowed = (chat) => !config.ignore.has(chat) && (config.scope === 'all' || config.allowed.has(chat));
+  if (config.scope === 'listed' && !['web-list', 'web-status'].includes(command) && config.allowed.size === 0) {
     throw new Error('Use web-list, then set WHATSAPP_WEB_CHATS to the approved chat IDs.');
   }
   const path = env.WHATSAPP_WEB_DB ?? '.whatsapp-for-agents/web.sqlite';
@@ -123,14 +167,13 @@ export async function runWeb(command, id, env, sender, readText) {
     if (command === 'web-watch') {
       const send = sender();
       const delivering = new Set();
-      let fault = false;
       let stopping = false;
       const stop = () => { stopping = true; };
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
       async function deliver(event) {
         let state = 'accepted';
-        if (allowed.has(event.chat)) {
+        if (allowed(event.chat)) {
           try { await send(notificationFrom(event)); } catch { state = 'held'; }
         } else {
           state = 'held';
@@ -150,29 +193,66 @@ export async function runWeb(command, id, env, sender, readText) {
           delivering.add(active);
         }
       }
+      let previousFault;
+      function faultEvent(code) {
+        if (code !== previousFault) console.error(`WhatsApp Web fault: ${code}.`);
+        previousFault = code;
+        setRuntime(db, 'fault', code);
+        if (config.scope !== 'all') return;
+        const event = recordFault(db, code);
+        if (event) void send(event).catch(() => console.error('Could not deliver WhatsApp fault event.'));
+      }
+      function clearFault() {
+        if (previousFault) console.log('WhatsApp Web watch recovered.');
+        previousFault = undefined;
+        setRuntime(db, 'fault', '');
+      }
+      let lastProgress = Date.now();
+      const watchdog = setInterval(() => {
+        if (Date.now() - lastProgress > 90_000) {
+          console.error('WhatsApp Web watchdog detected a stalled scan.');
+          process.exit(1);
+        }
+      }, 5000).unref();
       try {
         console.log('Watching approved WhatsApp Web chats.');
         while (!stopping) {
+          lastProgress = Date.now();
+          setRuntime(db, 'heartbeat', new Date(lastProgress).toISOString());
           try {
             wake();
             const pages = await targets(port);
-            const scans = await Promise.allSettled(pages.map(target => withPage(target, async (page) => {
-              const snapshot = await page.snapshot();
-              if (!snapshot || !allowed.has(snapshot.chat)) return false;
-              recordSnapshot(db, snapshot);
-              wake();
-              return true;
-            })));
-            if (!scans.some(scan => scan.status === 'fulfilled' && scan.value)) throw new Error();
-            if (fault) console.log('WhatsApp Web watch recovered.');
-            fault = false;
+            if (config.scope === 'all') {
+              if (pages.length !== 1) {
+                faultEvent(pages.length ? 'multiple_whatsapp_tabs' : 'no_whatsapp_tab');
+              } else {
+                const completed = await withBrowserLock(db, () => withPage(pages[0], async (page) => {
+                  const result = await scanAll(db, page, allowed);
+                  if (result) faultEvent(result);
+                  else clearFault();
+                }));
+                if (completed) wake();
+              }
+            } else {
+              const scans = await Promise.allSettled(pages.map(target => withPage(target, async (page) => {
+                const snapshot = await page.snapshot();
+                if (!snapshot || !allowed(snapshot.chat)) return null;
+                recordSnapshot(db, snapshot);
+                wake();
+                return snapshot.chat;
+              })));
+              const readable = new Set(scans.flatMap(scan => scan.status === 'fulfilled' && scan.value ? [scan.value] : []));
+              const missing = [...config.allowed].some(chat => allowed(chat) && !readable.has(chat));
+              if (missing) faultEvent(readable.size ? 'some_chats_unavailable' : 'no_readable_approved_chat');
+              else clearFault();
+            }
           } catch {
-            if (!fault) console.error('No readable approved chat. Check Chrome, WhatsApp login and the open chat.');
-            fault = true;
+            faultEvent('chrome_or_scan_unavailable');
           }
           await delay(750);
         }
       } finally {
+        clearInterval(watchdog);
         process.removeListener('SIGINT', stop);
         process.removeListener('SIGTERM', stop);
         await Promise.all(delivering);
@@ -180,11 +260,45 @@ export async function runWeb(command, id, env, sender, readText) {
       return;
     }
     if (command === 'web-status') {
-      console.log(JSON.stringify(webStatus(db), null, 2));
+      const events = webStatus(db);
+      if (config.scope === 'all') {
+        const runtime = Object.fromEntries(db.prepare('SELECT key, value FROM web_runtime').all().map(({ key, value }) => [key, value]));
+        const chats = db.prepare(`
+          SELECT chat, id AS last_event, delivery, reply
+          FROM web_events WHERE seq IN (SELECT MAX(seq) FROM web_events GROUP BY chat)
+          ORDER BY seq DESC
+        `).all();
+        console.log(JSON.stringify({ scope: config.scope, owners: [...config.owners], replyPolicy: config.replyPolicy, runtime, chats, events }, null, 2));
+      } else {
+        console.log(JSON.stringify(events, null, 2));
+      }
       return;
     }
     const event = db.prepare('SELECT * FROM web_events WHERE id = ?').get(id);
-    if (!event || !allowed.has(event.chat)) throw new Error('Unknown or unapproved event.');
+    if (!event || !allowed(event.chat)) throw new Error('Unknown or unapproved event.');
+    const context = db.prepare('SELECT messages, approved_at FROM web_context WHERE event_id = ?').get(id);
+    if (command === 'web-approve') {
+      if (!validApproval(config, await readText())) throw new Error('Owner approval token was not accepted.');
+      const change = db.prepare(`
+        UPDATE web_context SET approved_at = ?
+        WHERE event_id = ? AND EXISTS (
+          SELECT 1 FROM web_events WHERE id = ? AND reply = 'ready' AND delivery IN ('sending', 'accepted')
+        )
+      `).run(Date.now(), id, id);
+      if (!change.changes) throw new Error('No active all-chats event is awaiting a reply.');
+      console.log('One reply approved for this event.');
+      return;
+    }
+    if (command === 'web-read' && context) {
+      const messages = JSON.parse(context.messages);
+      const latest = messages.at(-1);
+      const identity = chatAccess(config, event.chat);
+      console.log(JSON.stringify({ id, chatId: event.chat, ...identity, senderId: latest.senderId ?? null,
+        senderName: latest.senderName ?? null, replyAllowed: mayReply(config, event.chat, false),
+        messageIds: messages.map(message => message.id),
+        text: messages.flatMap(message => message.text ? [message.text] : []).join('\n'), messages }));
+      return;
+    }
     if (command === 'web-complete') {
       const result = db.prepare(`
         UPDATE web_events SET reply = 'skipped'
@@ -204,43 +318,125 @@ export async function runWeb(command, id, env, sender, readText) {
       return;
     }
     const text = command === 'web-reply' ? await readText() : undefined;
-    for (const target of await targets(port)) {
-      const handled = await withPage(target, async (page) => {
-        const snapshot = await page.snapshot();
-        const message = snapshot?.chat === event.chat &&
-          snapshot.messages.find(item => item.id === event.message_id && !item.outgoing);
-        if (!message) return false;
-        if (command === 'web-read') {
-          console.log(JSON.stringify({ id, text: message.text }));
-          return true;
-        }
-        const lock = db.prepare(`UPDATE web_events SET reply = 'preparing', reply_started_at = ? WHERE id = ? AND reply = 'ready'
-          AND NOT EXISTS (SELECT 1 FROM web_events WHERE chat = ? AND reply IN ('preparing', 'sending', 'unknown'))`);
-        if (!lock.run(Date.now(), id, event.chat).changes) throw new Error('A reply already exists or this chat has a held reply.');
-        const update = db.prepare('UPDATE web_events SET reply = ?, reply_verified_at = ? WHERE id = ?');
-        let started = false;
-        let state;
+    const approved = ownerApproved && context?.approved_at > Date.now() - 10 * 60_000;
+    if (command === 'web-reply' && !mayReply(config, event.chat, approved)) throw new Error('Reply denied by the configured chat policy.');
+    const pages = await targets(port);
+    if (config.scope === 'all' && pages.length !== 1) throw new Error('All-chats mode requires exactly one WhatsApp Web tab.');
+    const messageIds = new Set(context ? JSON.parse(context.messages).map(message => message.id) : [event.message_id]);
+    const lookup = async () => {
+      let mayHaveWritten = false;
+      for (const target of pages) {
         try {
-          state = await sendReply(page, message, text, () => {
-            update.run('sending', null, id);
-            started = true;
+          const handled = await withPage(target, async (page) => {
+            const prior = await page.snapshot();
+            if (config.scope === 'all' && !prior) throw new Error('Open the original WhatsApp chat before replying.');
+            try {
+              const snapshot = config.scope === 'all' ? await openVerifiedChat(page, event.chat) : prior;
+              const message = snapshot?.chat === event.chat &&
+                snapshot.messages.findLast(item => messageIds.has(item.id) && !item.outgoing);
+              if (!message) return false;
+              if (command === 'web-read') {
+                console.log(JSON.stringify({ id, chatId: event.chat, ...chatAccess(config, event.chat),
+                  senderId: message.senderId ?? null, senderName: message.senderName ?? null,
+                  replyAllowed: mayReply(config, event.chat, false), messageIds: [message.id], text: message.text }));
+                return true;
+              }
+              mayHaveWritten = true;
+              await replyToMessage(db, page, event, message, text, approved);
+              return true;
+            } finally {
+              if (config.scope === 'all' && prior?.chat && prior.chat !== event.chat) {
+                try {
+                  if (!await openVerifiedChat(page, prior.chat)) throw new Error();
+                } catch {
+                  setRuntime(db, 'fault', 'original_chat_cannot_be_restored');
+                  console.error('Could not restore the previously open chat.');
+                }
+              }
+            }
           });
+          if (handled) return;
         } catch (error) {
-          update.run(started ? 'unknown' : 'ready', null, id);
-          if (started) throw new Error('Reply outcome unknown. Review WhatsApp Web before any further reply.');
-          throw error;
+          if (mayHaveWritten || config.scope === 'all') throw error;
         }
-        update.run(state === 'blocked' ? 'ready' : state, state === 'sent' ? Date.now() : null, id);
-        if (state !== 'sent') throw new Error(state === 'blocked'
-          ? 'Send blocked. Check the composer and chat in WhatsApp Web.'
-          : 'Reply outcome unknown. Review WhatsApp Web before any further reply.');
-        console.log('Reply verified in WhatsApp Web.');
-        return true;
-      });
-      if (handled) return;
+      }
+      throw new Error('The original incoming message is no longer visible in an approved tab.');
+    };
+    if (config.scope === 'all') {
+      if (!await withBrowserLock(db, lookup, 2000)) throw new Error('The browser is busy with another chat. No reply was attempted.');
+    } else {
+      await lookup();
     }
-    throw new Error('The original incoming message is no longer visible in an approved tab.');
   } finally {
     db.close();
   }
+}
+
+async function replyToMessage(db, page, event, message, text, approved) {
+  const startedAt = Date.now();
+  const lock = db.prepare(`
+    UPDATE web_events SET reply = 'preparing', reply_started_at = ?
+    WHERE id = ? AND reply = 'ready' AND delivery IN ('sending', 'accepted')
+      AND NOT EXISTS (SELECT 1 FROM web_events WHERE chat = ? AND reply IN ('preparing', 'sending', 'unknown'))
+  `);
+  if (!lock.run(startedAt, event.id, event.chat).changes) {
+    throw new Error('This event is not ready or the chat has a held reply.');
+  }
+  const update = db.prepare(`
+    UPDATE web_events SET reply = ?, reply_verified_at = ?
+    WHERE id = ? AND reply_started_at = ? AND reply = ?
+  `);
+  let started = false;
+  let state;
+  try {
+    state = await sendReply(page, message, text, () => {
+      if (!update.run('sending', null, event.id, startedAt, 'preparing').changes) {
+        throw new Error('The reply claim expired. No send was attempted.');
+      }
+      started = true;
+      if (approved) db.prepare('UPDATE web_context SET approved_at = NULL WHERE event_id = ?').run(event.id);
+    }, startedAt + 30_000);
+  } catch (error) {
+    update.run(started ? 'unknown' : 'ready', null, event.id, startedAt, started ? 'sending' : 'preparing');
+    if (started) throw new Error('Reply outcome unknown. Review WhatsApp Web before any further reply.');
+    throw error;
+  }
+  if (!update.run(state === 'blocked' ? 'ready' : state, state === 'sent' ? Date.now() : null,
+    event.id, startedAt, 'sending').changes) throw new Error('The reply claim expired during delivery. Check WhatsApp Web.');
+  if (state !== 'sent') throw new Error(state === 'blocked'
+    ? 'Send blocked. Check the composer and chat in WhatsApp Web.'
+    : 'Reply outcome unknown. Review WhatsApp Web before any further reply.');
+  console.log('Reply verified in WhatsApp Web.');
+}
+
+export async function scanAll(db, page, allowed) {
+  const list = await page.chatList();
+  if (!list || list.fault) return list?.fault ?? 'wrong_page';
+  const current = await page.snapshot();
+  const candidates = chatCandidates(db, list.rows);
+  const changedHere = candidates.find(row => row.id === current?.chat);
+  if (current && allowed(current.chat)) {
+    const complete = recordSnapshot(db, current, new Date(), { batch: true, candidate: !!changedHere, unread: changedHere?.unreadDelta });
+    if (changedHere) acknowledgeRow(db, changedHere, complete);
+  }
+  let fault = list.unverified ? 'some_chat_ids_unavailable' : '';
+  if (!current || !list.rows.some(row => row.id === current.chat)) return fault || 'original_chat_cannot_be_restored';
+  try {
+    for (const row of candidates.filter(candidate => candidate.id !== current.chat).slice(0, 2)) {
+      if (!allowed(row.id)) { acknowledgeRow(db, row); continue; }
+      const snapshot = await openVerifiedChat(page, row.id);
+      if (!snapshot) {
+        fault = 'chat_identity_mismatch';
+        acknowledgeRow(db, row, false);
+        if (!await openVerifiedChat(page, current.chat)) break;
+        continue;
+      }
+      const complete = recordSnapshot(db, snapshot, new Date(), { batch: true, candidate: true, unread: row.unreadDelta });
+      acknowledgeRow(db, row, complete);
+      if (!complete) fault = 'chat_history_incomplete';
+    }
+  } finally {
+    if (!await openVerifiedChat(page, current.chat)) fault = 'original_chat_cannot_be_restored';
+  }
+  return fault;
 }

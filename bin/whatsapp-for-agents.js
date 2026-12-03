@@ -10,6 +10,7 @@ const help = `Usage: whatsapp-for-agents [--env-file FILE] COMMAND
   web-watch            Watch approved open chats and wake Grok Bot.
   web-read ID          Read the exact incoming message for an event.
   web-reply ID         Reply with UTF-8 text from standard input.
+  web-approve ID       Record one owner-approved reply using an approval token on stdin.
   web-status           Inspect recent browser events.
   web-complete ID      Complete an active event without replying.
   web-resolve ID       Release a reviewed event without resending.
@@ -51,7 +52,16 @@ async function run(args) {
   if (command === 'web-init' && args.length <= 2) {
     const path = id ?? '.env.web';
     try {
-      writeFileSync(path, 'GROKBOT_WEBHOOK_URL=\nGROKBOT_WEBHOOK_KEY=\nWHATSAPP_WEB_CHATS=\n', { flag: 'wx', mode: 0o600 });
+      writeFileSync(path, `GROKBOT_WEBHOOK_URL=
+GROKBOT_WEBHOOK_KEY=
+WHATSAPP_WEB_SCOPE=listed
+WHATSAPP_WEB_CHATS=
+# WHATSAPP_WEB_OWNERS=
+# WHATSAPP_WEB_REPLY_POLICY=owners
+# WHATSAPP_WEB_IGNORE=
+# WHATSAPP_WEB_NO_REPLY=
+# WHATSAPP_WEB_APPROVAL_HASH=
+`, { flag: 'wx', mode: 0o600 });
       console.log(`Created private configuration at ${path}.`);
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
@@ -59,10 +69,11 @@ async function run(args) {
     }
     return;
   }
-  const webCommands = ['web-list', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve', 'web-complete'];
+  const webCommands = ['web-list', 'web-watch', 'web-read', 'web-reply', 'web-status', 'web-resolve', 'web-complete', 'web-approve'];
   if (webCommands.includes(command)) {
-    const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete'].includes(command);
-    if (args.length !== (needsId ? 2 : 1)) throw new Error('Invalid browser command arguments.');
+    const approved = command === 'web-reply' && args[2] === '--approved-by-owner';
+    const needsId = ['web-read', 'web-reply', 'web-resolve', 'web-complete', 'web-approve'].includes(command);
+    if (args.length !== (approved ? 3 : needsId ? 2 : 1)) throw new Error('Invalid browser command arguments.');
     const { runWeb } = await import('../src/web.js');
     await runWeb(command, id, process.env, configuredSender, async () => {
       if (stdin.isTTY) throw new Error('Pipe a reply to standard input.');
@@ -75,7 +86,7 @@ async function run(args) {
       reply = reply.replace(/\r\n/g, '\n').trim();
       if (!reply) throw new Error('Reply text is empty.');
       return reply;
-    });
+    }, approved);
     return;
   }
   if (command === 'serve' && args.length === 1) {
