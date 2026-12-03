@@ -121,6 +121,24 @@ test('baseline, reconnect overlap, duplicates, and outgoing bubbles', (t) => {
   assert.equal(count(), 2);
 });
 
+test('previously stored renderer IDs deduplicate their bare store equivalents after upgrade', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-id-upgrade-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'fixture.sqlite');
+  const old = new DatabaseSync(file);
+  old.exec('CREATE TABLE seen (message_id TEXT PRIMARY KEY, chat TEXT NOT NULL)');
+  old.prepare('INSERT INTO seen VALUES (?, ?)').run(`false_${chat}_3AOLD`, chat);
+  old.close();
+  const db = openWebInbox(file);
+  try {
+    recordSnapshot(db, snapshot(msg('3AOLD'), msg('3ANEW')), new Date(), { candidate: true, unread: 2 });
+    recordSnapshot(db, snapshot(msg(`false_${chat}_3AOLD`), msg(`false_${chat}_3ANEW`)));
+    assert.deepEqual(db.prepare('SELECT message_id FROM web_events').all().map(event => event.message_id), ['3ANEW']);
+  } finally {
+    db.close();
+  }
+});
+
 test('independent chats can dispatch together and each chat stays in order', (t) => {
   const db = openWebInbox(':memory:');
   t.after(() => db.close());

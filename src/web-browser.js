@@ -66,6 +66,7 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
   }
   const header = main.querySelector('header');
   const selectedRow = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
+  const navigation = window.__waBridgeRowNavigation;
   const idAttributes = ['data-id', 'data-message-id', 'data-msg-id'];
   const bubbleSelector = '.message-in, .message-out, [data-testid="msg-container"]';
   const messageSelector = '[data-id], [data-message-id], [data-msg-id], .message-in[id], .message-out[id], [data-testid="msg-container"][id]';
@@ -162,6 +163,13 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
     : messages.some(message => message.chat) ? 'mixed' : 'bare';
   const store = readStore(!messages.length);
   const structure = { idFormat, contactOpen: !!drawer, renderedBubbles: main.querySelectorAll(bubbleSelector).length,
+    renderedMessageIds: messages.length,
+    navigationConfirmed: !!navigation && (
+      (!!selectedRow && selectedRow.closest('[role="row"], [data-testid="cell-frame-container"]') === navigation.row &&
+        selectedRow !== navigation.selectedRow) ||
+      (!!navigation.header && (header !== navigation.header || header?.innerText !== navigation.headerText) &&
+        !!navigation.anchor && !navigation.anchor.isConnected)
+    ),
     storeAvailable: !!store.exposed, navigationHint,
     identityEvidence: { contactInfo: !!(evidence(contactDrawer).length ||
       (!groupDrawer && directDrawer && phones(contactDrawer).length)), header: !!(phones(header).length || evidence(header).length),
@@ -176,6 +184,7 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
     (!remembered.selectedRow || remembered.selectedRow === selectedRow) &&
     remembered?.headerText === header?.innerText;
   const sessionChat = anchorStillPresent ? remembered.chat : null;
+  structure.lastVerifiedSource = anchorStillPresent ? remembered.identitySource ?? null : null;
   const structured = groups[0] ?? directPhones[0] ?? headerIds[0];
   const chat = structured ?? bubbleChats[0] ?? store.chat ?? (options.fresh ? null : sessionChat);
   const conflicting = bubbleChats.some(id => id !== chat && !(id.endsWith('@lid') && chat?.endsWith('@c.us'))) ||
@@ -197,7 +206,6 @@ export function readPage(contactAction = null, options = {}, readStore = () => (
   }
   return {
     ...structure, chat, token: marker, identitySource,
-    lastVerifiedSource: anchorStillPresent ? remembered.identitySource ?? null : null,
     messageSource: fromStore ? 'active_store' : messages.length ? 'renderer' : null,
     messages: fromStore ? store.messages.map(message => ({
       ...message, chat, senderId: !message.outgoing && !chat.endsWith('@g.us') ? chat : message.senderId,
@@ -260,7 +268,7 @@ function readChatList(chatToOpen = null) {
     const match = entries.get(chatToOpen);
     if (!match) return false;
     const row = match.element.querySelector('[role="gridcell"], [data-testid="cell-frame-container"]') ?? match.element;
-    if (readChatList.beforeClick) readChatList.beforeClick();
+    if (readChatList.beforeClick) readChatList.beforeClick(match.element);
     row.click();
     return true;
   }
@@ -330,18 +338,28 @@ export async function withPage(target, work) {
     const dom = (action, options) => evaluate(`(${readPage.toString()})(${JSON.stringify(action)}, ${JSON.stringify(options)}, ${readActiveStore.toString()})`);
     const chatList = (chat = null) => evaluate(`(() => {
       const scan = ${readChatList.toString()};
-      scan.beforeClick = () => { delete window.__waBridgeVerifiedChat; delete window.__waBridgeDrawer; };
+      scan.beforeClick = (row) => {
+        const main = document.querySelector('#main, [data-testid="conversation-panel-wrapper"], [data-testid="conversation-panel"]');
+        const header = main?.querySelector('header');
+        window.__waBridgeRowNavigation = {
+          row, header, headerText: header?.innerText,
+          anchor: main?.querySelector('.message-in, .message-out, [data-testid="msg-container"]'),
+          selectedRow: document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]'),
+        };
+        delete window.__waBridgeVerifiedChat;
+        delete window.__waBridgeDrawer;
+      };
       return scan(${JSON.stringify(chat)});
     })()`);
     async function snapshot({ fresh = false, readOnly = false } = {}) {
       const initial = await dom(null, { fresh, readOnly, token: fresh && !readOnly ? randomUUID() : undefined });
-      if (readOnly || !initial || (initial.chat && !initial.chat.endsWith('@lid')) || initial.contactOpen) return initial;
+      if (readOnly || !initial || initial.chat || initial.contactOpen) return initial;
       if (!await dom('open')) return initial;
       try {
         const deadline = performance.now() + 1200;
         while (performance.now() < deadline) {
           const result = await dom(null, { fresh: true, token: randomUUID() });
-          if (result?.chat && !result.chat.endsWith('@lid')) return result;
+          if (result?.chat) return result;
           await delay(100);
         }
         return initial;

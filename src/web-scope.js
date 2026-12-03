@@ -53,7 +53,7 @@ export function installScope(db) {
       hint TEXT PRIMARY KEY, chat TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS web_candidates (
-      chat TEXT PRIMARY KEY, snapshot TEXT NOT NULL, retry_at INTEGER NOT NULL
+      chat TEXT PRIMARY KEY, snapshot TEXT NOT NULL, retry_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS web_runtime (
       key TEXT PRIMARY KEY, value TEXT NOT NULL
@@ -67,6 +67,9 @@ export function installScope(db) {
     CREATE INDEX IF NOT EXISTS seen_by_chat ON seen(chat);
     CREATE INDEX IF NOT EXISTS web_events_by_chat ON web_events(chat, delivery, reply);
   `);
+  if (!db.prepare('PRAGMA table_info(web_candidates)').all().some(column => column.name === 'attempts')) {
+    db.exec('ALTER TABLE web_candidates ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
+  }
 }
 
 export function setRuntime(db, key, value) {
@@ -116,8 +119,9 @@ export async function openVerifiedChat(page, chat, hint = null) {
   while (performance.now() < deadline) {
     await delay(125);
     const snapshot = await page.snapshot({ fresh: true });
-    if (snapshot?.chat === chat) return snapshot;
-    if (snapshot?.chat && snapshot.chat !== before?.chat) return chat ? null : snapshot;
+    if (snapshot?.chat && snapshot.chat === chat) return snapshot;
+    if (!chat && snapshot?.chat && snapshot.navigationConfirmed) return snapshot;
+    if (chat && snapshot?.chat && snapshot.chat !== before?.chat) return null;
   }
   return null;
 }
@@ -137,7 +141,8 @@ export function chatCandidates(db, rows) {
   const save = db.prepare('INSERT INTO web_chat_rows VALUES (?, ?) ON CONFLICT (chat) DO UPDATE SET snapshot = excluded.snapshot');
   const pending = db.prepare('SELECT snapshot FROM web_candidates WHERE chat = ?');
   const saveCandidate = db.prepare(`
-    INSERT INTO web_candidates VALUES (?, ?, 0) ON CONFLICT (chat) DO UPDATE SET snapshot = excluded.snapshot
+    INSERT INTO web_candidates (chat, snapshot, retry_at) VALUES (?, ?, 0)
+    ON CONFLICT (chat) DO UPDATE SET snapshot = excluded.snapshot
   `);
   const baseline = !db.prepare("SELECT 1 FROM web_runtime WHERE key = 'all_baselined'").get();
   const clockTime = /^\d{1,2}:\d{2}(?::\d{2})?(?:\s?[ap]\.?m\.?)?$/i;
@@ -147,13 +152,16 @@ export function chatCandidates(db, rows) {
       const saved = lookup.get(row.id);
       const previous = saved ? JSON.parse(saved.snapshot) : null;
       const laterTime = previous && row.time !== previous.time && clockTime.test(row.time) && clockTime.test(previous.time);
-      const changed = previous && (row.unread > previous.unread || row.preview !== previous.preview || laterTime);
+      const previewKey = createHash('sha256').update(row.preview ?? '').digest('hex');
+      const previousKey = previous?.previewKey ?? (previous && createHash('sha256').update(previous.preview ?? '').digest('hex'));
+      const changed = previous && (row.unread > previous.unread || previewKey !== previousKey || laterTime);
       if (!baseline && !row.outgoing && (changed || (!previous && row.unread > 0))) {
         const prior = pending.get(row.id);
         const priorDelta = prior ? JSON.parse(prior.snapshot).unreadDelta : 0;
-        saveCandidate.run(row.id, JSON.stringify({ ...row, unreadDelta: Math.max(row.unread - (previous?.unread ?? 0), priorDelta, 0) }));
+        saveCandidate.run(row.id, JSON.stringify({ id: row.id, chat: row.chat ?? null,
+          unreadDelta: Math.max(row.unread - (previous?.unread ?? 0), priorDelta, 0) }));
       }
-      save.run(row.id, JSON.stringify(row));
+      save.run(row.id, JSON.stringify({ unread: row.unread, time: row.time, previewKey }));
     }
     setRuntime(db, 'all_baselined', 'true');
     db.exec('COMMIT');
@@ -168,5 +176,9 @@ export function chatCandidates(db, rows) {
 
 export function acknowledgeRow(db, row, complete = true) {
   if (complete) db.prepare('DELETE FROM web_candidates WHERE chat = ?').run(row.id);
-  else db.prepare('UPDATE web_candidates SET retry_at = ? WHERE chat = ?').run(Date.now() + 2500, row.id);
+  else db.prepare(`
+    UPDATE web_candidates SET attempts = attempts + 1,
+      retry_at = ? + min(120000, 2500 * (1 << min(attempts, 6)))
+    WHERE chat = ?
+  `).run(Date.now(), row.id);
 }

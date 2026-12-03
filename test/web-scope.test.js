@@ -87,7 +87,7 @@ test('a mismatched candidate never contributes message data or changes the basel
   };
   await scanAll(db, page, () => true);
   rows = [row(direct, 'existing'), row(group, 'new', 1)];
-  assert.equal(await scanAll(db, page, () => true), 'chat_identity_mismatch');
+  assert.equal(await scanAll(db, page, () => true), 'candidate_chat_unverified');
   assert.equal(db.prepare('SELECT COUNT(*) count FROM web_events').get().count, 0);
   assert.equal(db.prepare('SELECT chat FROM web_candidates').get().chat, group);
   assert.deepEqual(chatCandidates(db, rows), []);
@@ -162,7 +162,7 @@ test('anonymous rows resolve to independently verified chats, and identical bare
       current = hint === ownerHint ? direct : other;
       return true;
     },
-    snapshot: async () => ({ chat: current, messages: history.get(current) }),
+    snapshot: async () => ({ chat: current, messages: history.get(current), navigationConfirmed: current === other }),
   };
   await scanAll(db, page, () => true);
   history.get(direct).push(bubble(direct, '3ASHARED', 'first'));
@@ -192,7 +192,9 @@ test('an unverified starting view and a failed candidate do not stop other chats
       current = hint;
       return true;
     },
-    snapshot: async () => current === valid ? { chat: direct, messages: [bubble(direct, '3AREACHABLE', 'new')] } : { idFormat: 'none' },
+    snapshot: async () => current === valid
+      ? { chat: direct, navigationConfirmed: true, messages: [bubble(direct, '3AREACHABLE', 'new')] }
+      : { idFormat: 'none', chat: null, messages: [] },
   };
   await scanAll(db, page, () => true);
   rows = [rows[0], row(unknown, 'first unread', 1), row(valid, 'second unread', 1)];
@@ -200,4 +202,26 @@ test('an unverified starting view and a failed candidate do not stop other chats
   assert.equal(current, starting);
   assert.equal(db.prepare('SELECT chat FROM web_events').get().chat, direct);
   assert.equal(db.prepare('SELECT chat FROM web_candidates').get().chat, unknown);
+});
+
+test('a late proof for the old chat does not resolve a row click that did not navigate', async (t) => {
+  const db = openWebInbox(':memory:');
+  t.after(() => db.close());
+  let rows = [{ ...row('hint:Starting', 'baseline'), active: true }, row('hint:Did not open', 'baseline')];
+  let clicked = false;
+  const page = {
+    chatList: async hint => {
+      if (!hint) return { rows, rowCount: rows.length };
+      clicked = true;
+      return true;
+    },
+    snapshot: async () => clicked
+      ? { chat: direct, navigationConfirmed: false, messages: [bubble(direct, '3AOLD', 'old')] }
+      : { chat: null, messages: [] },
+  };
+  await scanAll(db, page, () => true);
+  rows = [rows[0], row('hint:Did not open', 'new', 1)];
+  await scanAll(db, page, () => true);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM web_events').get().count, 0);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM web_candidates').get().count, 1);
 });
