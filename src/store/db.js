@@ -1,6 +1,7 @@
 import { closeSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { has02Tables, migrateFrom02 } from './migrate.js';
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -29,7 +30,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS aliases (lid TEXT PRIMARY KEY, pn TEXT NOT NULL, source TEXT);
 `;
 
-export function openDb(path) {
+export function openDb(path, { now = Date.now() } = {}) {
   if (path !== ':memory:') {
     path = resolve(path);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -39,7 +40,12 @@ export function openDb(path) {
   try {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
     db.exec(SCHEMA);
-    if (getMeta(db, 'schema_version') === null) setMeta(db, 'schema_version', '3');
+    if (getMeta(db, 'schema_version') === null) {
+      withTx(db, () => {
+        if (has02Tables(db)) migrateFrom02(db, now);
+        setMeta(db, 'schema_version', '3');
+      });
+    }
     return db;
   } catch (error) {
     db.close();
