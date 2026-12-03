@@ -9,6 +9,7 @@ export function readPage(contactAction = null, options = {}) {
   const main = document.querySelector('#main');
   if (!main) return null;
   const header = main.querySelector('header');
+  const selectedRow = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
   const evidence = element => [element?.getAttribute('data-chat-id'), element?.getAttribute('data-jid'),
     element?.getAttribute('data-group-id')].filter(value => /^[a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us)$/i.test(value || ''));
   const phone = value => {
@@ -27,7 +28,8 @@ export function readPage(contactAction = null, options = {}) {
   const opened = window.__waBridgeDrawer;
   const contactDrawer = opened?.header === header && opened?.main === main &&
     opened?.anchor?.isConnected && main.contains(opened.anchor) &&
-    opened.anchor.getAttribute('data-id') === opened.anchorId && opened.headerText === header?.innerText ? drawer : null;
+    opened.anchor.getAttribute('data-id') === opened.anchorId && opened.headerText === header?.innerText &&
+    (!opened.selectedRow || opened.selectedRow === selectedRow) ? drawer : null;
   const phones = source => {
     if (!source) return [];
     const fields = source.querySelectorAll('a[href^="tel:"], [data-phone-number], [data-testid="contact-phone-number"], [data-testid="phone-number"], [itemprop="telephone"]');
@@ -49,7 +51,7 @@ export function readPage(contactAction = null, options = {}) {
     const opener = control.closest('button,[role="button"]') ?? control;
     if (!header.contains(opener)) return false;
     const anchor = Array.from(main.querySelectorAll('[data-id]')).at(-1);
-    window.__waBridgeDrawer = { header, main, headerText: header.innerText, anchor, anchorId: anchor.getAttribute('data-id') };
+    window.__waBridgeDrawer = { header, main, headerText: header.innerText, selectedRow, anchor, anchorId: anchor.getAttribute('data-id') };
     opener.click();
     return true;
   }
@@ -65,7 +67,7 @@ export function readPage(contactAction = null, options = {}) {
   const normalize = id => id.replace(/@s\.whatsapp\.net$/i, '@c.us');
   const messages = Array.from(main.querySelectorAll('[data-id]')).slice(-100).flatMap(node => {
     const id = node.getAttribute('data-id');
-    const parts = /^(true|false)_([^_]+)_(.+)$/.exec(id);
+    const parts = /^(true|false)_([a-z0-9.:-]+@(?:c\.us|s\.whatsapp\.net|lid|g\.us))_(.+)$/i.exec(id);
     if (!/^[a-z0-9_.:@-]+$/i.test(id || '')) return [];
     const bubble = node.closest('.message-in,.message-out') || node.querySelector('.message-in,.message-out');
     if (!bubble) return [];
@@ -102,6 +104,7 @@ export function readPage(contactAction = null, options = {}) {
   const anchorStillPresent = remembered?.header === header && remembered?.main === main &&
     remembered?.anchor?.isConnected && main.contains(remembered.anchor) &&
     remembered.anchor.getAttribute('data-id') === remembered.anchorId &&
+    (!remembered.selectedRow || remembered.selectedRow === selectedRow) &&
     remembered?.headerText === header?.innerText;
   const sessionChat = anchorStillPresent ? remembered.chat : null;
   const chat = groups[0] ?? directPhones[0] ?? headerIds[0] ?? bubbleChats[0] ??
@@ -112,7 +115,7 @@ export function readPage(contactAction = null, options = {}) {
   const marker = options.token ?? (anchorStillPresent && remembered.chat === chat ? remembered.token : null);
   if (options.token && header && messages.length && !options.readOnly) {
     window.__waBridgeVerifiedChat = {
-      chat, header, main, anchor: messages.at(-1).node, headerText: header.innerText, token: options.token,
+      chat, header, main, selectedRow, anchor: messages.at(-1).node, headerText: header.innerText, token: options.token,
       anchorId: messages.at(-1).id,
     };
   }
@@ -293,9 +296,11 @@ export async function sendReply(page, incoming, text, markSending, deadline = In
     const token = ${JSON.stringify(before.token ?? null)};
     if (token) {
       const verified = window.__waBridgeVerifiedChat;
+      const selectedRow = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
       if (verified?.token !== token || verified.header !== header || verified.main !== main ||
         !verified.anchor?.isConnected || !main.contains(verified.anchor) ||
         verified.anchor.getAttribute('data-id') !== verified.anchorId ||
+        (verified.selectedRow && verified.selectedRow !== selectedRow) ||
         verified.headerText !== header?.innerText || verified.chat !== ${JSON.stringify(incoming.chat)}) return null;
     }
     const message = Array.from(main.querySelectorAll('[data-id]')).find(node =>
