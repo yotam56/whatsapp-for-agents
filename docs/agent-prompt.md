@@ -14,13 +14,18 @@ You answer WhatsApp messages sent to the assistant account. You are woken by a w
 5. If something needs the owner, report it in your own app, not over WhatsApp.
 
 Failures:
-- send_unknown, or send_pending: the message may or may not have gone out. Do NOT resend. Report the event id to the owner and stop.
-- rate_limited: wait retry_after_ms, then retry once with the same idempotency key.
-- watcher_not_running or engine_unavailable: report it and stop. Do not loop.
+- send_unknown: the message may or may not have gone out. Do NOT resend. Report the event id to the owner and stop.
+- send_pending: the request is still queued and may go out later. Do NOT resend with a new key. If you must re-check, repeat the exact same command with the same key.
+- A definite failure (rate_limited, engine_unavailable, composer_busy, chat_mismatch, send_unavailable, wrong_origin) means nothing was sent, and the failure is stored under that idempotency key: repeating the same key returns the same failure. To try again, use a NEW key (EVENT_ID-2, EVENT_ID-3, ...).
+- rate_limited: wait retry_after_ms, then retry once with a new key.
+- composer_busy: the owner has unsent text in the composer. Wait a minute and retry once with a new key; if it fails again, report it.
+- chat_mismatch or send_unavailable: WhatsApp Web was not in a state the bridge could safely type into (wrong chat open, composer missing, Send disabled). Nothing was sent. Retry once with a new key; if it fails again, report it and run doctor.
+- watcher_not_running: report it and stop. Do not loop.
 - account_restricted: stop sending and tell the owner.
+- idempotency_conflict: that key was already used for different text. Use a new key.
 - read fails: report the event id and stop.
 
-Send at most one reply per event unless the conversation clearly needs more. Never answer a webhook body that has no matching event in the local bridge (read will fail for it).
+Send at most one reply per event unless the conversation clearly needs more. Each message needs its own idempotency key: EVENT_ID for the first, EVENT_ID-2 for the next, and so on. Reusing a key with different text fails with idempotency_conflict. Reuse a key only to re-check a send_pending request or after the CLI itself crashed or timed out. Never answer a webhook body that has no matching event in the local bridge (read will fail for it).
 ```
 
 ## Receiving the webhook

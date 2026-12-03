@@ -1,6 +1,6 @@
 # Agent setup prompt
 
-When the owner asks you to connect their WhatsApp, install a tagged release of `whatsapp-for-agents` (`npm install -g git+https://github.com/yotam56/whatsapp-for-agents.git#v0.3.0`) on a machine that can run Chrome and stay online. Follow the [README quick start](../README.md#quick-start). Do the shell, Chrome launch, config and routine yourself. Hand the screen to the owner for the QR scan. Never ask for a code or copy a browser profile.
+When the owner asks you to connect their WhatsApp, install `whatsapp-for-agents` (`npm install -g github:yotam56/whatsapp-for-agents`; pin a release tag once one is published) on a machine that can run Chrome and stay online. Follow the [README quick start](../README.md#quick-start). Do the shell, Chrome launch, config and routine yourself. Hand the screen to the owner for the QR scan. Never ask for a code or copy a browser profile.
 
 You need a shell on the bridge host, now and every time a message arrives, because `read` and `reply` are local commands.
 

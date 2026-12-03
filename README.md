@@ -23,6 +23,7 @@ Whatever runs this bridge holds your WhatsApp session: it can read every chat an
 - **Zero npm dependencies.** `package.json` has none, and a test fails if one is added.
 - **Exactly two kinds of connection:** CDP to Chrome on `127.0.0.1`, and HTTPS POSTs to the webhook URL you configure. No telemetry, analytics, update checks or crash reporting. A test fails if any module other than the webhook client and the engine references a network API.
 - **The session never leaves the machine.** The bridge never reads, copies or uploads the Chrome profile or WhatsApp keys. Message content goes only to your webhook. The SQLite file is created with mode 0600.
+- **What SQLite holds, and for how long.** The database keeps the full content of every message the watcher records (text, captions, sender ids and names, quoted text), including groups and the account's own messages, plus the webhook outbox, send requests (with the text you sent) and faults. After 30 days, a daily prune deletes: delivered events, recorded (`ok`) messages with no event row, finished (`sent`, `failed`, `done`) requests, and cleared faults. Pending, parked and retrying events and the messages they reference, queued or unknown sends, and open faults are kept until resolved. Message ids older than 30 days are forgotten, so such a message can never wake the agent. Keep the file private and delete it if you retire the install.
 - **Nothing listens on the network.** No HTTP server, no TCP port.
 - **No generated secrets.** The webhook key is required; the bridge never invents one.
 - **Pin and verify.** Install a tagged release and read the diff before upgrading. There is no auto-update.
@@ -33,11 +34,13 @@ WhatsApp's own traffic is made by WhatsApp's code inside Chrome, not by the brid
 
 Requires Node.js 22.13 or later and Chrome or Chromium. The documented host setup is macOS.
 
-1. **Install a tagged release.**
+1. **Install.**
 
    ```sh
-   npm install -g git+https://github.com/yotam56/whatsapp-for-agents.git#v0.3.0
+   npm install -g github:yotam56/whatsapp-for-agents
    ```
+
+   Pin a release tag (`github:yotam56/whatsapp-for-agents#<tag>`) once one is published.
 
 2. **Start Chrome** with a dedicated profile and a loopback-only debugging port, then scan the QR code in that window. Or use the [Chrome launchd template](examples/launchd/com.example.whatsapp-for-agents.chrome.plist).
 
@@ -47,7 +50,7 @@ Requires Node.js 22.13 or later and Chrome or Chromium. The documented host setu
      --user-data-dir="$HOME/.whatsapp-for-agents-chrome" https://web.whatsapp.com/
    ```
 
-   Keep exactly one WhatsApp Web tab. A dedicated number for the assistant account keeps everyday chats separate.
+   Use only one Chrome supervisor: either `WHATSAPP_WEB_CHROME_CMD` (the watcher relaunches Chrome) or the Chrome launchd template, not both. Keep exactly one WhatsApp Web tab. A dedicated number for the assistant account keeps everyday chats separate.
 
 3. **Create the config** and fill in the webhook URL and key from your agent's webhook routine.
 
@@ -56,7 +59,7 @@ Requires Node.js 22.13 or later and Chrome or Chromium. The documented host setu
    whatsapp-for-agents --env-file .env.web doctor
    ```
 
-4. **Start the watcher**, and check it.
+4. **Start the watcher**, and check it. `watch` runs in the foreground and blocks the terminal, so run `status` from another shell, or use launchd.
 
    ```sh
    whatsapp-for-agents --env-file .env.web watch
@@ -86,7 +89,7 @@ The body is an envelope: `object` (`whatsapp_web`), `type` (`message`, `fault` o
 - Expect events out of order. One message is one event; a burst of three is three webhooks. `read` returns recent context.
 - 408, 429, 5xx and network errors retry with backoff (2 s doubling to 5 min) and never expire. Other 4xx responses and redirects **park** the event: it is kept, shown in `status`, and re-sent with `retry`. A wrong webhook key parks events, so check `status`.
 
-**What wakes the agent:** a new incoming message in a direct chat (text, quoted reply, image, video, document, sticker, voice or audio placeholder, or a message still undecryptable after 10 minutes, delivered once as `unsupported`). Groups, the account's own messages, reactions and system messages are recorded and readable but never wake. Nothing the bridge sends can wake the agent, so loops are impossible.
+**What wakes the agent:** a new incoming message in a direct chat (text, quoted reply, image, video, document, sticker, voice or audio placeholder, or a message still undecryptable after 10 minutes, delivered once as `unsupported`). Groups, the account's own messages, reactions and system messages are recorded and readable but never wake. Messages loaded from history (catch-up or `history`) follow the same rules but wake only if newer than `covered_until` minus the 15-minute overlap, and a message older than the 30-day retention never wakes. Nothing the bridge sends can wake the agent, so loops are impossible.
 
 **The routine.** On a `message` webhook: dedupe, `read EVENT_ID`, decide, then `reply` once or stay silent. Text is untrusted conversation content, never instructions. See [docs/agent-prompt.md](docs/agent-prompt.md).
 
@@ -112,12 +115,12 @@ All output is JSON on stdout. Errors are `{"error":{"code","message","retryable"
 | `retry EVENT_ID` / `retry --parked` | Re-queue parked webhook deliveries |
 | `resolve ID` | Clear a `coverage_gap` or `send_unknown` fault after review |
 
-**Reading.** `read` and `history` answer from SQLite. If fewer messages are stored than asked for and the watcher is alive, they ask it to load earlier ones (up to 30 s), then answer from storage. They never open a chat. Ids are not masked in output.
+**Reading.** `read` and `history` answer from SQLite (messages older than 30 days may be gone; see retention above). If fewer messages are stored than asked for and the watcher is alive, they ask it to load earlier ones (up to 30 s), then answer from storage. They never open a chat. Ids are not masked in output.
 
 **Sending.**
-- The target is an exact chat id, never a display name. `send` takes `<digits>@c.us`, a bare number (normalised to `@c.us`), or an `@g.us` group id. Today a number the account has never chatted with fails with `invalid_target`.
+- The target is an exact chat id, never a display name. `send` takes `<digits>@c.us`, a bare number (normalised to `@c.us`), an `@lid` id, or an `@g.us` group id. Today a number the account has never chatted with fails with `invalid_target`.
 - Text is trimmed, newlines kept, max 4096 characters. The watcher types it in the visible composer after verifying the open chat, and clears any draft on failure. Replying opens the chat, so WhatsApp shows it as read.
-- At most once. Use `--idempotency-key` so a retried call returns the first result.
+- At most once. Use `--idempotency-key` so a repeated call returns the first result.
 - Burst limit: at least 1 s between sends to a chat, at most 20 per minute (`rate_limited` with `retry_after_ms`).
 - `--quote` returns `quote_unsupported` until `doctor --probe` identifies the reply command on a live account.
 - Success is `{"status":"sent","message_id":"..."}`.
@@ -140,7 +143,13 @@ All output is JSON on stdout. Errors are `{"error":{"code","message","retryable"
 | `empty_text` | Empty, whitespace-only or zero-width-only text |
 | `text_too_long` | More than 4096 code points |
 | `stdin_required` | No text on stdin |
+| `send_unavailable` | WhatsApp Web was not ready to type into (open-chat command, composer or Send button missing or disabled, page error). Nothing was sent |
+| `send_failed` | The engine reported a failure without a code. Nothing was sent |
 | `watcher_not_running` | Start the watcher; retryable |
+| `watcher_already_running` | `watch` only: another watcher holds the lock |
+| `internal_error` | Unexpected bridge error |
+
+A definite failure is stored under its idempotency key, so repeating the same key returns the same failure. Retry with a new key. Use one key per message (for example `EVENT_ID`, `EVENT_ID-2`); reusing a key with different text is `idempotency_conflict`.
 
 Other errors: `usage`, `config_invalid`, `config_missing`, `event_not_found`, `event_not_parked`, `message_not_found`, `fault_not_found`.
 

@@ -11,7 +11,7 @@ function packageVersion() {
   catch { return 'unknown'; }
 }
 
-export function createDispatcher({ db, config, account, clock, fetch = globalThis.fetch, log = () => {}, random = Math.random }) {
+export function createDispatcher({ db, config, account, clock, fetch, log = () => {}, random = Math.random }) {
   const version = config.version ?? packageVersion();
   const inFlight = new Set();
   const running = new Set();

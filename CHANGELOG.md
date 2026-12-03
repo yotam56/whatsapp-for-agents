@@ -22,9 +22,14 @@ A rewrite for reliable wake, read and reply. **Breaking.**
 - Messages are no longer held for 2 s to batch; every message is its own event.
 - `--quote` and sends to a number never chatted with fail (`quote_unsupported`, `invalid_target`) until `doctor --probe` confirms the needed WhatsApp Web APIs on a live account.
 
+### Data and retention
+- SQLite holds full message content and the send text. After 30 days a daily prune removes delivered events, recorded messages without an event, finished requests and cleared faults. Pending, parked and retrying events, queued or unknown sends and open faults are kept.
+- Messages older than 30 days never wake the agent. History-loaded messages wake only if newer than `covered_until` minus the 15-minute overlap.
+- A definite send failure is stored under its idempotency key; retry with a new key.
+
 ### Upgrading from 0.2
 1. Stop the 0.2 watcher and any process supervising it. Back up the old database file.
-2. Install the 0.3.0 tag: `npm install -g git+https://github.com/yotam56/whatsapp-for-agents.git#v0.3.0`.
+2. Install 0.3.0: `npm install -g github:yotam56/whatsapp-for-agents`. Pin a release tag once one is published.
 3. Update the env file: keep the webhook URL and key (renamed to `WHATSAPP_WEB_WEBHOOK_URL` and `WHATSAPP_WEB_WEBHOOK_KEY` or left as the old names for now), drop the removed variables, and point `WHATSAPP_WEB_DB` at the existing database. It migrates in place with no replay: messages already in WhatsApp Web are recorded as seen, and undelivered 0.2 events are imported as `parked`.
 4. Update the agent routine to [docs/agent-prompt.md](docs/agent-prompt.md): the webhook type is `message`, the commands are `read` and `reply`, and there is no `web-complete`. Keep Chrome on the same profile; one WhatsApp tab only.
 5. Start `whatsapp-for-agents --env-file .env.web watch` under launchd (see `examples/launchd`), run `doctor` and `status`, and send a test message. Run `retry --parked` only if you want the old undelivered events delivered.

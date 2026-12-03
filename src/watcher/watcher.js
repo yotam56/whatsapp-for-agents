@@ -70,7 +70,7 @@ export async function runWatcher({
   config, engine, db, signal,
   clock = { now: () => Date.now() },
   log = stderrLog,
-  fetch = globalThis.fetch,
+  fetch,
   scheduler = realScheduler,
   watchdog: watchdogOptions = {},
   pid = process.pid,
