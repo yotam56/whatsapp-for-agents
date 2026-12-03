@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { readPage, sendReply } from '../src/web-browser.js';
+import { readActiveStore, readPage, sendReply } from '../src/web-browser.js';
 import { claimDelivery, openWebInbox, recordSnapshot, webStatus } from '../src/web.js';
 
 const chat = 'fixture@c.us';
@@ -18,7 +18,7 @@ test('a group info drawer cannot turn a participant telephone into chat identity
   const bubble = {
     getAttribute: field => field === 'data-id' ? '3AGROUP' : null,
     isConnected: true,
-    classList: { contains: () => false },
+    classList: { contains: name => name === 'message-in' },
     closest() { return this; },
     querySelector: selector => selector.includes('message-author') ? author : null,
   };
@@ -32,7 +32,7 @@ test('a group info drawer cannot turn a participant telephone into chat identity
   const document = { querySelector: selector => selector === '#main' ? main : drawer };
   const window = { __waBridgeDrawer: { header, main, anchor: bubble, anchorId: '3AGROUP', headerText: header.innerText } };
   const context = {
-    document, window, location: { origin: 'https://web.whatsapp.com' },
+    document, window, URLSearchParams, location: { origin: 'https://web.whatsapp.com' },
   };
   const inspect = () => runInNewContext(`(${readPage.toString()})(null, { fresh: true, readOnly: true })`, context);
   const result = inspect();
@@ -41,6 +41,38 @@ test('a group info drawer cannot turn a participant telephone into chat identity
   drawer.getAttribute = key => key === 'data-group-id' ? 'fixture@g.us' : null;
   assert.equal(inspect().chat, 'fixture@g.us');
   assert.equal(inspect().messages[0].senderId, null, 'a numeric display title is not sender evidence');
+});
+
+test('an exposed active chat can supply identity and message IDs without DOM IDs', () => {
+  const synthetic = 'fixture@lid';
+  const header = { innerText: 'Fixture display name', getAttribute: () => null, querySelectorAll: () => [] };
+  const main = { querySelector: selector => selector === 'header' ? header : null, querySelectorAll: () => [] };
+  const active = {
+    id: { _serialized: synthetic },
+    msgs: { models: [
+      { id: { id: '3AFIXTURE', remote: { _serialized: synthetic }, fromMe: false }, type: 'chat', body: 'message fixture' },
+      { id: { id: '3AOTHER', remote: { _serialized: 'different@lid' }, fromMe: false }, type: 'chat', body: 'unrelated' },
+    ] },
+  };
+  const window = { Store: { Chat: { getActive: () => active } } };
+  const document = { querySelector: selector => selector === '#main' ? main : null, querySelectorAll: () => [] };
+  const inspect = () => runInNewContext(`(${readPage.toString()})(null, { fresh: true }, ${readActiveStore.toString()})`, {
+    document, window, URLSearchParams, location: { origin: 'https://web.whatsapp.com', search: '?phone=synthetic' },
+  });
+  const result = inspect();
+  assert.equal(result.idFormat, 'none');
+  assert.equal(result.chat, synthetic);
+  assert.equal(result.identitySource, 'active_store');
+  assert.equal(result.messageSource, 'active_store');
+  assert.equal(result.messages.length, 1);
+  assert.equal(result.messages[0].id, '3AFIXTURE');
+
+  window.Store.Chat.getActiveChat = () => ({ id: { _serialized: 'different@lid' } });
+  assert.equal(inspect().chat, undefined, 'conflicting active pointers are rejected');
+  delete window.Store;
+  const unverified = inspect();
+  assert.equal(unverified.navigationHint, true);
+  assert.equal(unverified.chat, undefined, 'a URL cannot verify the selected chat');
 });
 
 test('existing inbox keeps reply state and reports timing only for measured events', (t) => {

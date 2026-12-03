@@ -177,3 +177,27 @@ test('anonymous rows resolve to independently verified chats, and identical bare
   assert.equal(events[0].message_id, events[1].message_id);
   assert.equal(chatAccess(webConfig({ WHATSAPP_WEB_OWNERS: '15550000001' }), events[1].chat).trusted, false);
 });
+
+test('an unverified starting view and a failed candidate do not stop other chats', async (t) => {
+  const db = openWebInbox(':memory:');
+  t.after(() => db.close());
+  const starting = 'hint:Starting view';
+  const unknown = 'hint:Unverified target';
+  const valid = 'hint:Reachable target';
+  let current = starting;
+  let rows = [{ ...row(starting, 'baseline'), active: true }, row(unknown, 'baseline'), row(valid, 'baseline')];
+  const page = {
+    chatList: async (hint) => {
+      if (!hint) return { rows, rowCount: rows.length };
+      current = hint;
+      return true;
+    },
+    snapshot: async () => current === valid ? { chat: direct, messages: [bubble(direct, '3AREACHABLE', 'new')] } : { idFormat: 'none' },
+  };
+  await scanAll(db, page, () => true);
+  rows = [rows[0], row(unknown, 'first unread', 1), row(valid, 'second unread', 1)];
+  await scanAll(db, page, () => true);
+  assert.equal(current, starting);
+  assert.equal(db.prepare('SELECT chat FROM web_events').get().chat, direct);
+  assert.equal(db.prepare('SELECT chat FROM web_candidates').get().chat, unknown);
+});
