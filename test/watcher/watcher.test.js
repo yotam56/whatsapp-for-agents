@@ -363,3 +363,28 @@ test('a 20 min clock jump between passes owes a catch-up; the stale reconcile do
   assert.deepEqual(w.fetch.events().map(e => [e.message.id, e.catch_up]), [['WHILE_ASLEEP', true]]);
   await w.stop();
 });
+
+test('a 60 s network outage starts no catch-up and leaves no coverage_gap after recovery', async () => {
+  const clock = fakeClock(BASE);
+  const engine = new FakeEngine({ clock });
+  engine.store(message({ id: 'M0', ts: BASE - 2 * MIN }));
+  const w = start({ clock, engine });
+  await settle();
+  await w.scheduler.advance(30_000);
+  // The network drops: the socket times out and history loading cannot reach back.
+  engine.view.state = 'TIMEOUT';
+  engine.view.socket = { state: 'TIMEOUT', stalled: true, reconnect: 'requested', attemptAt: null, stream: null };
+  engine.incomplete.add('1555000@c.us');
+  const before = engine.calls.loadMessages.length;
+  await w.scheduler.advance(60_000);
+  assert.equal(engine.calls.loadMessages.length - before, 0, 'no coverage pass while the socket is down');
+  assert.deepEqual(activeFaults(w.db).map(f => f.code), [], 'no coverage_gap while offline');
+  engine.view.state = 'CONNECTED';
+  engine.view.socket = { state: 'CONNECTED', stalled: false, reconnect: null, attemptAt: null, stream: null };
+  engine.incomplete.clear();
+  const recovered = clock.now();
+  await w.scheduler.advance(60_000);
+  assert.deepEqual(activeFaults(w.db).map(f => f.code), [], 'nothing left open after recovery');
+  assert.ok(Number(getMeta(w.db, 'last_reconcile_at')) > recovered, 'the owed catch-up completed once connected');
+  await w.stop();
+});

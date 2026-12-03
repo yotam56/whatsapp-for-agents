@@ -278,8 +278,13 @@ agent ──────────────────┘  (runs the CLI o
   - **Wait for offline delivery to finish (borrowed from whatsmeow).** After a reconnect,
     WhatsApp delivers queued messages in a burst before the client reports it is fully synced.
     Catch-up starts only once WhatsApp Web has left its syncing state (the stream or socket state
-    the probe identifies, §12). If that signal never comes within 5 min, catch-up runs anyway and
-    the pass does not advance `covered_until`.
+    the probe identifies, §12). If that signal never comes within 5 min while the socket stays
+    connected, catch-up runs anyway and the pass does not advance `covered_until`. An unreadable
+    syncing signal counts as synced only while the socket reports `CONNECTED`.
+  - **Never while offline.** While the socket is down (or the tab detached), no coverage pass
+    starts: the catch-up stays owed and starts once the socket is back. A pass that loses the
+    connection is abandoned. Gaps found in a pass are raised as `coverage_gap` only if the
+    connection is still settled when the pass ends, so an outage never leaves false gaps behind.
   - `covered_until` only advances once catch-up has succeeded for every chat, or every remaining
     chat has an open `coverage_gap`.
 - **Prove it live first.** Capture through `add`, type changes and history loading must be shown to

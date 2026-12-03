@@ -181,3 +181,56 @@ test('reconcile and catch-up do not advance while the socket is not connected or
   assert.equal((await runReconcile(t.ctx, t.engine)).complete, false);
   assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - 20 * MIN);
 });
+
+test('catch-up does not scan or raise coverage_gap while the socket is down', async () => {
+  const t = watcherCtx();
+  setMeta(t.db, 'covered_until', BASE - 20 * MIN);
+  t.engine.store(message({ id: 'A', ts: BASE - 10 * MIN }));
+  t.engine.incomplete.add('1555000@c.us');
+  t.engine.view.state = 'TIMEOUT';
+  t.engine.view.socket = { state: 'TIMEOUT', stalled: true, reconnect: 'requested', attemptAt: null, stream: null };
+  const result = await runCatchUp(t.ctx, t.engine);
+  assert.equal(result.complete, false);
+  assert.equal(t.engine.calls.loadMessages.length, 0, 'no history loads while offline');
+  assert.equal(t.clock.now(), BASE, 'no 5 min fallback for a down socket');
+  assert.deepEqual(activeFaults(t.db), []);
+});
+
+test('a gap seen in a pass is not raised when the connection dropped before the pass ended', async () => {
+  for (const run of [runCatchUp, runReconcile]) {
+    const t = watcherCtx();
+    setMeta(t.db, 'covered_until', BASE - 20 * MIN);
+    t.engine.store(message({ id: 'A', ts: BASE - 10 * MIN }));
+    t.engine.incomplete.add('1555000@c.us');
+    const load = t.engine.loadMessages.bind(t.engine);
+    t.engine.loadMessages = async (...args) => {
+      const result = await load(...args);
+      t.engine.view.state = 'TIMEOUT'; // the network drops mid-pass
+      return result;
+    };
+    const result = await run(t.ctx, t.engine);
+    assert.equal(result.complete, false, run.name);
+    assert.deepEqual(activeFaults(t.db), [], `${run.name}: a gap seen while unsettled is not raised`);
+    assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - 20 * MIN);
+  }
+});
+
+test('an unreadable syncing signal with a CONNECTED socket counts as synced', async () => {
+  const t = watcherCtx();
+  setMeta(t.db, 'covered_until', BASE - 20 * MIN);
+  t.engine.view.syncing = null;
+  const result = await runCatchUp(t.ctx, t.engine);
+  assert.equal(result.complete, true);
+  assert.equal(t.clock.now(), BASE, 'no 5 min wait');
+  assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - OVERLAP_MS);
+});
+
+test('the fresh-install baseline is not recorded while the socket is down', async () => {
+  const t = watcherCtx({ baseline: null });
+  t.engine.store(message({ id: 'H1', ts: BASE - MIN }));
+  t.engine.view.state = 'TIMEOUT';
+  const result = await runBaseline(t.ctx, t.engine);
+  assert.equal(result.ok, false);
+  assert.equal(getMeta(t.db, 'baseline_at'), null, 'retried once the socket is back');
+  assert.equal(t.engine.calls.listChats.length, 0);
+});

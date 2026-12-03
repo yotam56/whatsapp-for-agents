@@ -4,7 +4,7 @@ import { DECRYPT_TIMEOUT_MS, OVERLAP_MS, SYNCING_FALLBACK_MS } from '../constant
 import { getMeta, setMeta } from '../store/db.js';
 import { raiseFault } from '../store/faults.js';
 import { recordMessage } from '../store/messages.js';
-import { connectionSettled } from './health.js';
+import { connectionSettled, connectionUp } from './health.js';
 import { ingestMessage } from './ingest.js';
 
 const SYNC_POLL_MS = 1000;
@@ -17,17 +17,20 @@ const metaNumber = (db, key) => {
 };
 const byTimestamp = (a, b) => (Date.parse(a.timestamp) || 0) - (Date.parse(b.timestamp) || 0);
 
-// Waits until WhatsApp Web has left its syncing state (offline delivery finished), or 5 min.
-// Returns true when the signal came, false on the fallback.
+// Waits until the connection is settled (connected and not syncing, connectionSettled).
+// Returns 'settled' when it is; 'fallback' when the socket stayed up but syncing never cleared
+// within 5 min; 'down' at once when the socket is down, detached or stalled (or the watcher is
+// stopping). A 'down' pass is abandoned: the caller keeps the catch-up owed until it reconnects.
 async function waitForSync(ctx, engine) {
   const sleep = ctx.sleep ?? defaultSleep;
   const deadline = ctx.clock.now() + SYNCING_FALLBACK_MS;
   for (;;) {
-    if (ctx.stopping?.()) return false;
+    if (ctx.stopping?.()) return 'down';
     let health = null;
     try { health = await engine.health(); } catch { health = null; }
-    if (health?.syncing === false) return true;
-    if (ctx.clock.now() >= deadline) return false;
+    if (connectionSettled(health)) return 'settled';
+    if (!connectionUp(health)) return 'down';
+    if (ctx.clock.now() >= deadline) return 'fallback';
     await sleep(SYNC_POLL_MS);
   }
 }
@@ -38,7 +41,7 @@ async function waitForSync(ctx, engine) {
 export async function runBaseline(ctx, engine, { skip = () => false } = {}) {
   const { db, clock } = ctx;
   if (getMeta(db, 'baseline_at')) return { ok: true, ran: false };
-  await waitForSync(ctx, engine);
+  if (await waitForSync(ctx, engine) === 'down') return { ok: false, ran: false };
   const start = clock.now();
   const since = start - OVERLAP_MS; // older messages can never wake (baseline - skew rule)
   const chats = await engine.listChats(since);
@@ -52,15 +55,17 @@ export async function runBaseline(ctx, engine, { skip = () => false } = {}) {
   return { ok: true, ran: true };
 }
 
-// Loads every active chat since `since`, ingests what is unrecorded in timestamp order, and
-// raises coverage_gap for a chat whose messages cannot be loaded back far enough.
-// Returns whether every chat was either covered or has an open coverage_gap.
+// Loads every active chat since `since` and ingests what is unrecorded in timestamp order.
+// Returns { covered, gaps }: covered is false when a chat's load failed; gaps lists the chats whose
+// messages could not be loaded back far enough. The caller raises the gaps only if the connection
+// is still settled at the end of the pass: an incomplete load while offline is not a real gap.
 async function scan(ctx, engine, { since, passStart, catchUp }) {
   const chats = (await engine.listChats(since)).filter(chat => !(chat.lastTs < since));
   const collected = [];
+  const gaps = [];
   let covered = true;
   for (const chat of chats) {
-    if (ctx.stopping?.()) return false;
+    if (ctx.stopping?.()) return { covered: false, gaps: [] };
     let result;
     try {
       result = await engine.loadMessages(chat.id, since);
@@ -70,14 +75,26 @@ async function scan(ctx, engine, { since, passStart, catchUp }) {
       continue;
     }
     collected.push(...result.messages);
-    if (!result.complete) {
-      const { isNew } = raiseFault(ctx.db, 'coverage_gap', chat.id, { from: iso(since), to: iso(passStart) }, ctx.clock.now());
-      if (isNew) ctx.log?.({ level: 'warn', event: 'fault', code: 'coverage_gap', key: chat.id });
-    }
+    if (!result.complete) gaps.push({ chat: chat.id, detail: { from: iso(since), to: iso(passStart) } });
   }
   collected.sort(byTimestamp);
   for (const msg of collected) ingestMessage(ctx, msg, { catchUp });
-  return covered;
+  return { covered, gaps };
+}
+
+function raiseGaps(ctx, gaps) {
+  for (const gap of gaps) {
+    const { isNew } = raiseFault(ctx.db, 'coverage_gap', gap.chat, gap.detail, ctx.clock.now());
+    if (isNew) ctx.log?.({ level: 'warn', event: 'fault', code: 'coverage_gap', key: gap.chat });
+  }
+}
+
+// True when the pass may count: the watcher is running and the connection is still settled.
+// Only then are the pass's gaps raised.
+async function finishPass(ctx, engine, gaps) {
+  const settled = !ctx.stopping?.() && await settledNow(engine);
+  if (settled) raiseGaps(ctx, gaps);
+  return settled;
 }
 
 async function settledNow(engine) {
@@ -94,10 +111,12 @@ export async function runCatchUp(ctx, engine) {
   const { db, clock } = ctx;
   const coveredUntil = metaNumber(db, 'covered_until') ?? metaNumber(db, 'baseline_at');
   if (coveredUntil === null) return { complete: false };
-  const synced = await waitForSync(ctx, engine);
+  const wait = await waitForSync(ctx, engine);
+  if (wait === 'down') return { complete: false };
+  const synced = wait === 'settled';
   const passStart = clock.now();
-  const covered = await scan(ctx, engine, { since: coveredUntil - OVERLAP_MS, passStart, catchUp: true });
-  const complete = synced && covered && !ctx.stopping?.() && await settledNow(engine);
+  const { covered, gaps } = await scan(ctx, engine, { since: coveredUntil - OVERLAP_MS, passStart, catchUp: true });
+  const complete = await finishPass(ctx, engine, gaps) && synced && covered;
   if (complete) {
     advanceCovered(db, passStart - OVERLAP_MS);
     setMeta(db, 'last_reconcile_at', passStart);
@@ -115,8 +134,8 @@ export async function runReconcile(ctx, engine) {
   const passStart = clock.now();
   const previous = metaNumber(db, 'last_reconcile_at');
   const gap = previous !== null && passStart - previous > OVERLAP_MS;
-  const covered = await scan(ctx, engine, { since: passStart - OVERLAP_MS, passStart, catchUp: false });
-  const complete = covered && !gap && !ctx.stopping?.() && await settledNow(engine);
+  const { covered, gaps } = await scan(ctx, engine, { since: passStart - OVERLAP_MS, passStart, catchUp: false });
+  const complete = await finishPass(ctx, engine, gaps) && covered && !gap;
   if (complete) {
     advanceCovered(db, passStart - OVERLAP_MS);
     setMeta(db, 'last_reconcile_at', passStart);

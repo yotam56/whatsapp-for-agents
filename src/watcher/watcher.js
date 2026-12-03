@@ -14,7 +14,7 @@ import { getMeta, setMeta, withTx } from '../store/db.js';
 import { clearFault, raiseFault } from '../store/faults.js';
 import { getRequest, markStaleSendingUnknown } from '../store/requests.js';
 import { processRequests } from './actions.js';
-import { HEALTH_CODES, connectionSettled, deriveFaults, deriveSession, publishFaults, syncHealthFaults } from './health.js';
+import { HEALTH_CODES, connectionSettled, connectionUp, deriveFaults, deriveSession, publishFaults, syncHealthFaults } from './health.js';
 import { ingestMessage } from './ingest.js';
 import { acquireLock, refreshLock, releaseLock } from './lock.js';
 import { expirePendingDecrypt, runBaseline, runCatchUp, runReconcile } from './reconcile.js';
@@ -158,6 +158,7 @@ export async function runWatcher({
   const liveKey = msg => `${msg.chat?.id}\x1f${msg.id}`;
   let attached = false;
   let listenerOk = false;
+  let socketUp = false; // from the last health check: coverage passes run only while it holds
   let needCatchUp = true;
   let stalledSince = null;
   let requestRun = null;
@@ -248,6 +249,7 @@ export async function runWatcher({
     // or syncing (a reconnect burst carries old timestamps); catch up once it is back.
     if (!nowListenerOk || !listenerOk || !connectionSettled(health)) needCatchUp = true;
     listenerOk = nowListenerOk;
+    socketUp = connectionUp(health);
     if (health?.account?.id && health.account.id !== account?.id) {
       account = { id: health.account.id, phone: health.account.phone ?? null };
       guard('account', () => setMeta(db, 'account', JSON.stringify(account)));
@@ -260,7 +262,9 @@ export async function runWatcher({
     if (health) guard('faults', () => syncHealthFaults(ctx, faults));
     if (dbFaultRaised) faults.add('database_error');
     writeSnapshot(deriveSession(health, faults, attached), health, faults);
-    if (listenerOk && needCatchUp) startCoverage('catch-up');
+    // A catch-up stays owed while the socket is down; it starts once the socket is back (and waits
+    // there for syncing to end). Starting passes while offline would only raise false gaps.
+    if (listenerOk && socketUp && needCatchUp) startCoverage('catch-up');
   }
 
   // --- heartbeat lane: liveness, the lease, delivery retries, fault reports, database health ---
@@ -320,7 +324,7 @@ export async function runWatcher({
 
   function reconcileTick() {
     guard('decrypt expiry', () => expirePendingDecrypt(ctx));
-    if (listenerOk) startCoverage('reconcile');
+    if (listenerOk && socketUp) startCoverage('reconcile');
   }
 
   const cancels = [

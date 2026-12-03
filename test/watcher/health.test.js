@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CONDITION_FAULT_AFTER_MS } from '../../src/constants.js';
 import { activeFaults, clearFault, raiseFault } from '../../src/store/faults.js';
-import { deriveFaults, deriveSession, publishFaults, syncHealthFaults } from '../../src/watcher/health.js';
+import { connectionSettled, deriveFaults, deriveSession, publishFaults, syncHealthFaults } from '../../src/watcher/health.js';
 import { BASE, watcherCtx } from '../helpers/watcher-ctx.js';
 
 const OK = {
@@ -36,6 +36,16 @@ test('a stalled socket is socket_disconnected only after 60 s', () => {
   assert.deepEqual(codes(stalled, { socketStalledMs: 30_000 }), []);
   assert.deepEqual(codes(stalled, { socketStalledMs: 60_000 }), []);
   assert.deepEqual(codes(stalled, { socketStalledMs: 60_001 }), ['socket_disconnected']);
+});
+
+test('connectionSettled: an unreadable syncing signal counts only when the socket reports CONNECTED', () => {
+  assert.equal(connectionSettled(OK), true);
+  assert.equal(connectionSettled({ ...OK, syncing: true }), false);
+  assert.equal(connectionSettled({ ...OK, syncing: null }), true);
+  assert.equal(connectionSettled({ ...OK, syncing: null, state: null }), true, 'the socket model still says CONNECTED');
+  assert.equal(connectionSettled({ ...OK, syncing: null, state: null, socket: { state: 'UNKNOWN', stalled: false } }), false);
+  assert.equal(connectionSettled({ ...OK, syncing: false, state: 'TIMEOUT' }), false, 'an offline Stream is not settled');
+  assert.equal(connectionSettled({ ...OK, socket: { state: 'OPENING', stalled: true } }), false);
 });
 
 test('session state', () => {

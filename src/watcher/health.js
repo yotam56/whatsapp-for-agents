@@ -38,14 +38,22 @@ export function deriveFaults(health, { socketStalledMs = 0 } = {}) {
   return faults;
 }
 
-// True when the socket is connected and WhatsApp Web is not syncing: only then can a coverage
-// pass claim that what the store holds is complete (a reconnect burst may still be arriving).
-// Unreadable fields (null, 'UNKNOWN') do not count against it.
-export function connectionSettled(health) {
-  if (!health || !health.attached || health.syncing === true || health.socket?.stalled) return false;
+// True when attached and the socket is up (possibly still syncing): no state reports it down or
+// stalled. Unreadable socket fields (null, 'UNKNOWN') do not count against it.
+export function connectionUp(health) {
+  if (!health || !health.attached || health.socket?.stalled) return false;
   if (typeof health.state === 'string' && health.state !== 'CONNECTED') return false;
   const socketState = health.socket?.state;
   return !(typeof socketState === 'string' && socketState !== 'CONNECTED' && socketState !== 'UNKNOWN');
+}
+
+// True when the socket is up and WhatsApp Web is not syncing: only then can a coverage pass claim
+// that what the store holds is complete (a reconnect burst may still be arriving). An unreadable
+// syncing signal (null) counts as not syncing only while the socket positively reports CONNECTED.
+export function connectionSettled(health) {
+  if (!connectionUp(health) || health.syncing === true) return false;
+  if (health.syncing === false) return true;
+  return health.state === 'CONNECTED' || health.socket?.state === 'CONNECTED';
 }
 
 // 'STARTING' | 'SCAN_QR_CODE' | 'WORKING' | 'FAILED'. STOPPED is decided by status from the heartbeat.
