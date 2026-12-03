@@ -74,3 +74,19 @@ test('backoffMs doubles, is jittered +-20 % and caps at 5 min', () => {
   assert.ok(backoffMs(20) <= 360000);
   assert.equal(backoffMs(20, () => 0.5), 300000);
 });
+
+test('the response body is cancelled unread, and a failing cancel never changes the outcome', async () => {
+  for (const status of [200, 401]) {
+    let cancelled = 0;
+    const body = { cancel: () => { cancelled++; return Promise.resolve(); } };
+    const r = await postWebhook(target, envelope, { fetch: async () => ({ status, body }) });
+    assert.equal(cancelled, 1, String(status));
+    assert.equal(r.status, status);
+  }
+  const rejects = { cancel: () => Promise.reject(new Error('already used')) };
+  assert.equal((await postWebhook(target, envelope, { fetch: async () => ({ status: 204, body: rejects }) })).ok, true);
+  const throws = { cancel: () => { throw new Error('locked'); } };
+  assert.equal((await postWebhook(target, envelope, { fetch: async () => ({ status: 204, body: throws }) })).ok, true);
+  const never = { cancel: () => new Promise(() => {}) };
+  assert.equal((await postWebhook(target, envelope, { fetch: async () => ({ status: 204, body: never }) })).ok, true);
+});

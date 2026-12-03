@@ -1,7 +1,7 @@
 // Executes queued requests (send, history) one at a time (spec 6.4, 6.5).
 import { BridgeError } from '../errors.js';
 import { HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, OVERLAP_MS } from '../constants.js';
-import { getMeta } from '../store/db.js';
+import { getMeta, withTx } from '../store/db.js';
 import { messageKey } from '../ids.js';
 import { activeFaults, raiseFault } from '../store/faults.js';
 import { canonicalChat } from '../store/messages.js';
@@ -32,12 +32,17 @@ function restricted(db) {
 function markUnknown(ctx, request, reason) {
   const { db, clock } = ctx;
   const now = clock.now();
-  // An echo may already have proved the send while engine.send was still waiting.
-  if (getRequest(db, request.id)?.state === 'sent') return;
-  finishRequest(db, request.id, 'unknown', {
-    error: { code: 'send_unknown', message: 'The send may or may not have happened; it will not be retried.', retryable: false },
-  }, now);
-  raiseFault(db, 'send_unknown', request.id, { request_id: request.id, chat: request.chat }, now);
+  // The request becomes unknown together with its send_unknown fault, or neither changes.
+  const marked = withTx(db, () => {
+    // An echo may already have proved the send while engine.send was still waiting.
+    if (getRequest(db, request.id)?.state === 'sent') return false;
+    finishRequest(db, request.id, 'unknown', {
+      error: { code: 'send_unknown', message: 'The send may or may not have happened; it will not be retried.', retryable: false },
+    }, now);
+    raiseFault(db, 'send_unknown', request.id, { request_id: request.id, chat: request.chat }, now);
+    return true;
+  });
+  if (!marked) return;
   ctx.log?.({ level: 'warn', event: 'fault', code: 'send_unknown', key: request.id, reason });
 }
 

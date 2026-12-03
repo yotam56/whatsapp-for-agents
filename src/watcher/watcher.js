@@ -143,10 +143,13 @@ export async function runWatcher({
   // --- startup: a send left `sending` by a previous run may or may not have happened ---
   guard('stale sends', () => {
     const now = clock.now();
-    for (const id of markStaleSendingUnknown(db, now)) {
-      raiseFault(db, 'send_unknown', id, { request_id: id, chat: getRequest(db, id)?.chat ?? null }, now);
-      safeLog({ level: 'warn', event: 'fault', code: 'send_unknown', key: id, reason: 'restart' });
-    }
+    // Each send becomes unknown together with its send_unknown fault, or neither changes.
+    const ids = withTx(db, () => {
+      const stale = markStaleSendingUnknown(db, now);
+      for (const id of stale) raiseFault(db, 'send_unknown', id, { request_id: id, chat: getRequest(db, id)?.chat ?? null }, now);
+      return stale;
+    });
+    for (const id of ids) safeLog({ level: 'warn', event: 'fault', code: 'send_unknown', key: id, reason: 'restart' });
   });
   guard('heartbeat', () => setMeta(db, 'heartbeat_at', clock.now()));
   guard('prune', () => pruneStore(db, clock.now()));

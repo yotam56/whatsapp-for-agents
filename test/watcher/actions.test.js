@@ -5,6 +5,7 @@ import { activeFaults, raiseFault } from '../../src/store/faults.js';
 import { processRequests } from '../../src/watcher/actions.js';
 import { ingestMessage } from '../../src/watcher/ingest.js';
 import { message } from '../helpers/fake-engine.js';
+import { openDb } from '../../src/store/db.js';
 import { BASE, watcherCtx } from '../helpers/watcher-ctx.js';
 
 const req = (t, id) => parseRequest(getRequest(t.db, id));
@@ -154,4 +155,28 @@ test('history requests wait while ctx.ready() is false; sends still run', async 
   ready = true;
   await processRequests(t.ctx, t.engine);
   assert.equal(req(t, h.id).state, 'done');
+});
+
+test('marking a send unknown and raising send_unknown happen together or not at all', async () => {
+  const real = openDb(':memory:');
+  let failFaults = false;
+  const db = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return sql => {
+          if (failFaults && /^\s*INSERT INTO faults/.test(sql)) throw new Error('database is locked');
+          return target.prepare(sql);
+        };
+      }
+      const value = target[prop];
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const t = watcherCtx({ db });
+  t.engine.sendScript.push('timeout');
+  const r = createSend(db, { chat: '1555000@c.us', text: 'maybe sent', now: BASE });
+  failFaults = true;
+  await assert.rejects(processRequests(t.ctx, t.engine));
+  assert.equal(req(t, r.id).state, 'sending', 'not left unknown without its send_unknown fault');
+  assert.deepEqual(activeFaults(real), []);
 });

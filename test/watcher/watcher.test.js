@@ -414,3 +414,27 @@ test('a database_error left open by a previous run clears after the first health
   assert.ok(logs.some(l => l.event === 'recovered' && l.code === 'database_error'));
   await w.stop();
 });
+
+test('at startup a stale send is marked unknown only together with its send_unknown fault', async () => {
+  const real = openDb(':memory:');
+  setMeta(real, 'baseline_at', BASE - MIN);
+  const r = createSend(real, { chat: '1555000@c.us', text: 'in flight', now: BASE - 1000 });
+  real.prepare("UPDATE requests SET state = 'sending' WHERE id = ?").run(r.id);
+  const db = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return sql => {
+          if (/^\s*INSERT INTO faults/.test(sql)) throw Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR' });
+          return target.prepare(sql);
+        };
+      }
+      const value = target[prop];
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const w = start({ db });
+  await settle();
+  assert.equal(getRequest(real, r.id).state, 'sending', 'rolled back with the failed fault insert');
+  assert.deepEqual(activeFaults(real), []);
+  await w.stop();
+});

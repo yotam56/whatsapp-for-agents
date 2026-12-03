@@ -1,7 +1,8 @@
 import { BACKOFF_BASE_MS, BACKOFF_JITTER, BACKOFF_MAX_MS, WEBHOOK_TIMEOUT_MS } from '../constants.js';
 
 // POSTs one envelope. Never throws: the outcome says whether the caller should retry.
-// 3xx is not followed (redirect: 'manual') and is not retryable. The response body is never read.
+// 3xx is not followed (redirect: 'manual') and is not retryable. The response body is never read;
+// it is cancelled.
 export async function postWebhook({ url, key, version }, envelope, { eventId, attempt, fetch = globalThis.fetch } = {}) {
   const headers = {
     Authorization: `Bearer ${key}`,
@@ -21,6 +22,8 @@ export async function postWebhook({ url, key, version }, envelope, { eventId, at
       signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
     });
     const status = response.status;
+    // The body is never read: cancel it so the connection is released. Not awaited, never throws.
+    try { Promise.resolve(response.body?.cancel?.()).catch(() => {}); } catch { /* locked or already used */ }
     if (status >= 200 && status < 300) return { ok: true, status, retryable: false, error: null };
     const retryable = status === 408 || status === 429 || status >= 500;
     return { ok: false, status, retryable, error: `HTTP ${status}` };
