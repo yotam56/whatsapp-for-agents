@@ -1,0 +1,151 @@
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+
+function values(value = '') {
+  return new Set(value.split(',').map(item => item.trim()).filter(Boolean));
+}
+
+export function webConfig(env) {
+  const scope = env.WHATSAPP_WEB_SCOPE ?? 'listed';
+  if (!['all', 'listed'].includes(scope)) throw new Error('WHATSAPP_WEB_SCOPE must be all or listed.');
+  const replyPolicy = env.WHATSAPP_WEB_REPLY_POLICY ?? (scope === 'all' ? 'owners' : 'all');
+  if (!['owners', 'all', 'none'].includes(replyPolicy)) throw new Error('Invalid WHATSAPP_WEB_REPLY_POLICY.');
+  const owners = values(env.WHATSAPP_WEB_OWNERS);
+  if ([...owners].some(owner => !/^[1-9]\d{5,14}$/.test(owner))) {
+    throw new Error('WHATSAPP_WEB_OWNERS must contain international phone numbers as digits.');
+  }
+  const approvalHash = env.WHATSAPP_WEB_APPROVAL_HASH;
+  if (approvalHash && !/^[a-f\d]{64}$/i.test(approvalHash)) throw new Error('WHATSAPP_WEB_APPROVAL_HASH must be a SHA-256 hex digest.');
+  return { scope, replyPolicy, owners, approvalHash, allowed: values(env.WHATSAPP_WEB_CHATS),
+    ignore: values(env.WHATSAPP_WEB_IGNORE), noReply: values(env.WHATSAPP_WEB_NO_REPLY) };
+}
+
+export function chatAccess(config, chat) {
+  const chatType = chat.endsWith('@g.us') ? 'group' : 'direct';
+  const phone = /^(\d+)@(?:c\.us|s\.whatsapp\.net)$/.exec(chat)?.[1];
+  return { chatType, trusted: chatType === 'direct' && config.owners.has(phone) };
+}
+
+export function mayReply(config, chat, approved) {
+  if (config.ignore.has(chat) || config.noReply.has(chat) || config.replyPolicy === 'none') return false;
+  return config.replyPolicy === 'all' || chatAccess(config, chat).trusted || approved;
+}
+
+export function validApproval(config, token) {
+  return !!config.approvalHash && timingSafeEqual(
+    Buffer.from(config.approvalHash, 'hex'), createHash('sha256').update(token).digest(),
+  );
+}
+
+export function installScope(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS web_context (
+      event_id TEXT PRIMARY KEY, messages TEXT NOT NULL, batch_until INTEGER NOT NULL, approved_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS web_chat_rows (
+      chat TEXT PRIMARY KEY, snapshot TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS web_candidates (
+      chat TEXT PRIMARY KEY, snapshot TEXT NOT NULL, retry_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS web_runtime (
+      key TEXT PRIMARY KEY, value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS web_faults (
+      code TEXT PRIMARY KEY, reported_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS web_browser_lock (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), owner TEXT NOT NULL, expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS seen_by_chat ON seen(chat);
+    CREATE INDEX IF NOT EXISTS web_events_by_chat ON web_events(chat, delivery, reply);
+  `);
+}
+
+export function setRuntime(db, key, value) {
+  db.prepare('INSERT INTO web_runtime VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+    .run(key, String(value));
+}
+
+export function recordFault(db, code, now = Date.now()) {
+  const report = db.prepare(`
+    INSERT INTO web_faults VALUES (?, ?) ON CONFLICT (code) DO UPDATE SET reported_at = excluded.reported_at
+    WHERE web_faults.reported_at <= excluded.reported_at - 300000
+  `).run(code, now);
+  return report.changes ? { type: 'whatsapp.fault', id: randomUUID(), fault: code, receivedAt: new Date(now).toISOString() } : null;
+}
+
+export async function withBrowserLock(db, work, waitMs = 0) {
+  const owner = randomUUID();
+  const deadline = performance.now() + waitMs;
+  const claim = db.prepare(`
+    INSERT INTO web_browser_lock VALUES (1, ?, ?)
+    ON CONFLICT (singleton) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+    WHERE web_browser_lock.expires_at <= ?
+  `);
+  for (;;) {
+    const now = Date.now();
+    if (claim.run(owner, now + 60_000, now).changes) break;
+    if (performance.now() >= deadline) return false;
+    await delay(100);
+  }
+  try {
+    await work();
+    return true;
+  } finally {
+    db.prepare('DELETE FROM web_browser_lock WHERE owner = ?').run(owner);
+  }
+}
+
+export async function openVerifiedChat(page, chat) {
+  const before = await page.snapshot();
+  if (before?.chat === chat) return before;
+  if (!await page.chatList(chat)) return null;
+  const deadline = performance.now() + 3000;
+  while (performance.now() < deadline) {
+    await delay(125);
+    const snapshot = await page.snapshot();
+    if (snapshot?.chat === chat) return snapshot;
+    if (snapshot && snapshot.chat !== before?.chat) return null;
+  }
+  return null;
+}
+
+export function chatCandidates(db, rows) {
+  const lookup = db.prepare('SELECT snapshot FROM web_chat_rows WHERE chat = ?');
+  const save = db.prepare('INSERT INTO web_chat_rows VALUES (?, ?) ON CONFLICT (chat) DO UPDATE SET snapshot = excluded.snapshot');
+  const pending = db.prepare('SELECT snapshot FROM web_candidates WHERE chat = ?');
+  const saveCandidate = db.prepare(`
+    INSERT INTO web_candidates VALUES (?, ?, 0) ON CONFLICT (chat) DO UPDATE SET snapshot = excluded.snapshot
+  `);
+  const baseline = !db.prepare("SELECT 1 FROM web_runtime WHERE key = 'all_baselined'").get();
+  const clockTime = /^\d{1,2}:\d{2}(?::\d{2})?(?:\s?[ap]\.?m\.?)?$/i;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of rows) {
+      const saved = lookup.get(row.id);
+      const previous = saved ? JSON.parse(saved.snapshot) : null;
+      const laterTime = previous && row.time !== previous.time && clockTime.test(row.time) && clockTime.test(previous.time);
+      const changed = previous && (row.unread > previous.unread || row.preview !== previous.preview || laterTime);
+      if (!baseline && !row.outgoing && (changed || (!previous && row.unread > 0))) {
+        const prior = pending.get(row.id);
+        const priorDelta = prior ? JSON.parse(prior.snapshot).unreadDelta : 0;
+        saveCandidate.run(row.id, JSON.stringify({ ...row, unreadDelta: Math.max(row.unread - (previous?.unread ?? 0), priorDelta, 0) }));
+      }
+      save.run(row.id, JSON.stringify(row));
+    }
+    setRuntime(db, 'all_baselined', 'true');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  const rendered = new Set(rows.map(row => row.id));
+  return db.prepare('SELECT chat, snapshot FROM web_candidates WHERE retry_at <= ? ORDER BY retry_at, rowid').all(Date.now())
+    .filter(row => rendered.has(row.chat)).map(row => JSON.parse(row.snapshot));
+}
+
+export function acknowledgeRow(db, row, complete = true) {
+  if (complete) db.prepare('DELETE FROM web_candidates WHERE chat = ?').run(row.id);
+  else db.prepare('UPDATE web_candidates SET retry_at = ? WHERE chat = ?').run(Date.now() + 2500, row.id);
+}

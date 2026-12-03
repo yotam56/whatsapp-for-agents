@@ -45,4 +45,23 @@ Only a new incoming message with visible text in an approved chat starts a Grok 
 
 The watcher covers approved chats that have an open tab and a visible live message history. Chats without a tab, history that is no longer rendered, and WhatsApp UI changes can prevent delivery. The agent uses visible text; check the official app for collapsed messages or attachments. An uncertain send is held for human review. Use `web-status` to inspect events. After reviewing a held reply in WhatsApp, run `web-resolve EVENT_ID` to release the chat without resending. Review WhatsApp’s terms for your account and use this browser workflow only where authorized. [WhatsApp Terms](https://www.whatsapp.com/legal/terms-of-service)
 
+## Opt-in single-tab mode
+
+Set `WHATSAPP_WEB_SCOPE=all`, keep exactly one WhatsApp Web tab open, and open a conversation to establish the starting view. The watcher checks the current conversation and opens changed sidebar rows that expose one exact chat ID. It verifies the conversation identity, captures newly visible messages, and returns to the previous chat. A burst in one chat waits about two seconds for more messages, with a four-second cap. Other chats can dispatch independently.
+
+This is a browser-based mode with limited coverage. Chat rows outside the rendered sidebar, rows without exact IDs, and missing message history can cause missed events. Opening a conversation may affect its read state. Verify the mode on your account before retiring a working watcher. `web-status` in all-chats mode shows coverage faults, heartbeat, reply settings, latest event per chat, and timings. The watcher also posts a rate-limited `whatsapp.fault` webhook. Filter the Grok Bot reply routine to `whatsapp.message.received` so diagnostic events use no model tokens.
+
+| Setting | Effect |
+| --- | --- |
+| `WHATSAPP_WEB_SCOPE` | `listed` is the existing default. `all` uses one tab. |
+| `WHATSAPP_WEB_OWNERS` | Comma-separated international owner numbers as digits. Only a direct chat with a verified matching number is trusted. Groups and opaque WhatsApp IDs are untrusted. |
+| `WHATSAPP_WEB_REPLY_POLICY` | `owners` is the all-chats default. `all` permits replies to other captured chats. `none` disables replies. Listed mode preserves its existing reply behavior unless configured. |
+| `WHATSAPP_WEB_IGNORE` | Comma-separated exact chat IDs to skip. |
+| `WHATSAPP_WEB_NO_REPLY` | Comma-separated exact chat IDs that can generate events but cannot receive replies. |
+| `WHATSAPP_WEB_APPROVAL_HASH` | SHA-256 hex digest of a high-entropy token held by the owner. Enables explicit single-use approvals for the `owners` policy. |
+
+`web-read` reports trust, message IDs, and visible content. In all-chats mode the queue retains enough visible message content to process a batch after navigation or restart. Keep the database private. Sender IDs, timestamps, and captions can be absent when WhatsApp does not expose them. Display names never confer trust.
+
+To approve one event, the owner runs `web-approve EVENT_ID` with the private token on standard input. The routine then uses `web-reply EVENT_ID --approved-by-owner` for that specific event. Approvals expire after ten minutes and are consumed before a send. Keep the token outside the agent’s environment and chat transcript.
+
 Run `npm test` to verify the bridge with fixtures. [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT License](LICENSE)

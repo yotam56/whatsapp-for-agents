@@ -88,10 +88,39 @@ test('only commits a verified reply after marking the send as uncertain', async 
     snapshot: async () => ++snapshots === 1 ? snapshot(msg('incoming')) : snapshot(msg('incoming'), msg('out', true, 'reply')),
     evaluate: async (script) => {
       if (script.includes('button.click()')) calls.push('click');
+      if (script.includes("document.execCommand('insertText'")) calls.push('insert');
       return true;
     },
-    call: async (method) => calls.push(method),
   };
   assert.equal(await sendReply(page, msg('incoming'), 'reply', () => calls.push('mark')), 'sent');
-  assert.deepEqual(calls, ['Input.insertText', 'mark', 'click']);
+  assert.deepEqual(calls, ['insert', 'mark', 'click']);
+});
+
+test('an expired reply claim prevents the send click', async () => {
+  const calls = [];
+  const page = {
+    snapshot: async () => snapshot(msg('incoming')),
+    evaluate: async (script) => {
+      calls.push(script.includes('button.click()') ? 'click' : 'insert');
+      return true;
+    },
+  };
+  await assert.rejects(sendReply(page, msg('incoming'), 'reply', () => {
+    throw new Error('claim expired');
+  }), /claim expired/);
+  assert.deepEqual(calls, ['insert']);
+});
+
+test('a chat change after the click makes the send uncertain without clicking again', async () => {
+  let snapshots = 0;
+  let clicks = 0;
+  const page = {
+    snapshot: async () => ++snapshots === 1 ? snapshot(msg('incoming')) : { chat: 'different@c.us' },
+    evaluate: async (script) => {
+      if (script.includes('button.click()')) clicks++;
+      return true;
+    },
+  };
+  assert.equal(await sendReply(page, msg('incoming'), 'reply', () => {}), 'unknown');
+  assert.equal(clicks, 1);
 });
