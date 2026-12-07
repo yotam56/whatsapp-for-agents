@@ -11,7 +11,7 @@ Version 0.3 is a rewrite and a **breaking change**. See [Upgrading from 0.2](#up
 - One **watcher** process holds one long-lived connection (Chrome DevTools Protocol, loopback only) to one WhatsApp Web tab.
 - It listens to WhatsApp Web's own in-memory message store, so there is no screen scraping, no tab per chat and no clicking into chats. Reading never marks anything read.
 - Every message is committed to SQLite, then one webhook is sent at once for each incoming direct message. Nothing batches or delays it.
-- Reconciliation every 30 s and a catch-up after every reconnect cover anything the listener missed. If coverage cannot be proven it raises a `coverage_gap` fault instead of guessing.
+- Reconciliation every 30 s and a catch-up after every reconnect cover anything the listener missed. If coverage cannot be proven, and the listener was not running the whole time, it raises a `coverage_gap` fault instead of guessing.
 - The agent reads and replies through CLI commands that run **on the bridge host**.
 
 **The agent needs a shell on the machine that runs the bridge** (or must run the commands over SSH). The webhook only wakes it.

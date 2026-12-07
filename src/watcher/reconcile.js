@@ -86,7 +86,7 @@ async function scan(ctx, engine, { since, passStart, catchUp }) {
     if (!result.complete) {
       const detail = { from: iso(since), to: iso(passStart) };
       if (Array.isArray(result.diag)) detail.load = result.diag; // why loading stopped short
-      gaps.push({ chat: chat.id, detail });
+      gaps.push({ chat: chat.id, from: since, detail });
     }
   }
   collected.sort(byTimestamp);
@@ -102,15 +102,25 @@ function raiseGaps(ctx, gaps) {
 }
 
 // True when the pass may count: the watcher is running and the connection is still settled.
-// Only then are the pass's gaps raised.
-async function finishPass(ctx, engine, gaps) {
-  const settled = !ctx.stopping?.() && await settledNow(engine);
-  if (settled) raiseGaps(ctx, gaps);
-  return settled;
+// Only then are the pass's gaps raised, and only those the listener does not already cover.
+async function finishPass(ctx, engine, gaps, coveredBefore) {
+  if (ctx.stopping?.()) return false;
+  let health = null;
+  try { health = await engine.health(); } catch { health = null; }
+  if (!connectionSettled(health)) return false;
+  raiseGaps(ctx, gaps.filter(gap => !listenerCovers(health, gap.from, coveredBefore)));
+  return true;
 }
 
-async function settledNow(engine) {
-  try { return connectionSettled(await engine.health()); } catch { return false; }
+// An incomplete load is not a gap when this process's listener has run without a break since a
+// time already covered: earlier passes proved the window up to covered_until (or the window starts
+// later), and every message from listenerSince on reached the listener. WhatsApp Web unloads the
+// older messages of idle chats, so without this rule a quiet, healthy watcher raises gaps it can
+// never clear.
+function listenerCovers(health, from, coveredBefore) {
+  const since = health?.listenerSince;
+  if (typeof since !== 'number' || !Number.isFinite(since)) return false;
+  return since <= Math.max(from, coveredBefore ?? -Infinity);
 }
 
 const advanceCovered = (db, value) => {
@@ -128,7 +138,7 @@ export async function runCatchUp(ctx, engine) {
   const synced = wait === 'settled';
   const passStart = clock.now();
   const { covered, gaps } = await scan(ctx, engine, { since: coveredUntil - OVERLAP_MS, passStart, catchUp: true });
-  const complete = await finishPass(ctx, engine, gaps) && synced && covered;
+  const complete = await finishPass(ctx, engine, gaps, metaNumber(db, 'covered_until')) && synced && covered;
   if (complete) {
     advanceCovered(db, passStart - OVERLAP_MS);
     setMeta(db, 'last_reconcile_at', passStart);
@@ -144,10 +154,11 @@ export async function runCatchUp(ctx, engine) {
 export async function runReconcile(ctx, engine) {
   const { db, clock } = ctx;
   const passStart = clock.now();
+  const coveredBefore = metaNumber(db, 'covered_until');
   const previous = metaNumber(db, 'last_reconcile_at');
   const gap = previous !== null && passStart - previous > OVERLAP_MS;
   const { covered, gaps } = await scan(ctx, engine, { since: passStart - OVERLAP_MS, passStart, catchUp: false });
-  const complete = await finishPass(ctx, engine, gaps) && covered && !gap;
+  const complete = await finishPass(ctx, engine, gaps, coveredBefore) && covered && !gap;
   if (complete) {
     advanceCovered(db, passStart - OVERLAP_MS);
     setMeta(db, 'last_reconcile_at', passStart);

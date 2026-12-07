@@ -274,10 +274,33 @@ export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
     if (!chats.length) return { messages: [], complete: false, reason: 'chat_not_found' };
     let loader = null;
     try { loader = window.require('WAWebChatLoadMessages')?.loadEarlierMsgs; } catch { loader = null; }
+    // Current WhatsApp Web takes { chat } and returns the earlier messages without adding them to
+    // chat.msgs; older builds took (chat, msgs) and filled chat.msgs. The first call that works
+    // fixes the shape for the rest of this load.
+    let shape = null;
+    const callLoader = async chat => {
+      let first = null;
+      if (shape !== 'positional') {
+        try { const r = await loader({ chat }); shape = 'options'; return r; } catch (e) {
+          if (shape === 'options') throw e;
+          first = e;
+        }
+      }
+      try { const r = await loader(chat, chat.msgs); shape = 'positional'; return r; } catch (e) { throw first ?? e; }
+    };
+    const keyOf = model => {
+      try { return model?.id?._serialized ?? model?.id?.$1 ?? model?.id?.id ?? null; } catch { return null; }
+    };
     const loadOne = async chat => {
+      const extra = new Map(); // models the loader returned that chat.msgs does not hold
       const modelsOf = () => {
         const models = chat.msgs?.getModelsArray?.() ?? chat.msgs?.models;
-        return Array.isArray(models) ? models : [];
+        const list = Array.isArray(models) ? [...models] : [];
+        if (extra.size) {
+          const held = new Set(list.map(keyOf));
+          for (const [key, model] of extra) if (!held.has(key)) list.push(model);
+        }
+        return list;
       };
       const oldest = () => {
         let min = Infinity;
@@ -294,18 +317,26 @@ export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
       let stalled = false;
       while (!covered() && calls < (maxCalls || 10) && typeof loader === 'function') {
         calls++;
-        const before = modelsOf().length;
-        try { await loader(chat, chat.msgs); } catch (e) {
+        const beforeCount = modelsOf().length;
+        const beforeOldest = oldest();
+        let returned;
+        try { returned = await callLoader(chat); } catch (e) {
           try { error = String(e?.message ?? e).slice(0, 200); } catch { error = 'error'; }
           break;
         }
-        if (!covered() && modelsOf().length === before) { stalled = true; break; }
+        if (Array.isArray(returned)) {
+          for (const model of returned) {
+            const key = keyOf(model);
+            if (typeof key === 'string' && !extra.has(key)) extra.set(key, model);
+          }
+        }
+        if (!covered() && modelsOf().length === beforeCount && !(oldest() < beforeOldest)) { stalled = true; break; }
       }
       // Why coverage stopped where it did: counts and times only, never ids or text.
       const first = oldest();
       const diag = {
         count: modelsOf().length, oldest: Number.isFinite(first) ? new Date(first).toISOString() : null,
-        no_earlier: noEarlier(), calls, loader: typeof loader === 'function', stalled, error,
+        no_earlier: noEarlier(), calls, loader: typeof loader === 'function', shape, stalled, error,
       };
       return { models: modelsOf(), complete: covered(), calls, diag };
     };
@@ -731,8 +762,9 @@ export function probe() {
 
 // Load self-test for doctor --probe: does loadEarlierMsgs bring back older messages for a chat
 // that is not open? For the most recent chats other than the active one, it records the in-memory
-// message count and oldest time, calls the loader (with (chat, msgs), then with (chat) if nothing
-// loaded) and records the same again. It never opens a chat, types or sends, and it reports only
+// message count and oldest time, calls the loader (with { chat }, then the older (chat, msgs) and
+// (chat) shapes until one works, then that one a second time) and records what each call returned
+// and the same counts again. It never opens a chat, types or sends, and it reports only
 // counts, times, the chat kind and method names: no ids and no message text.
 export async function probeLoad(maxChats) {
   const out = { ran: false, loader: false, arity: null, chats: [], reason: null };
@@ -767,6 +799,11 @@ export async function probeLoad(maxChats) {
       } catch { /* none */ }
       return { count: models.length, oldest: Number.isFinite(min) ? new Date(min).toISOString() : null, state };
     };
+    const span = models => {
+      let min = Infinity;
+      for (const m of models) { const t = Number(m?.t); if (Number.isFinite(t) && t > 0 && t * 1000 < min) min = t * 1000; }
+      return { count: models.length, oldest: Number.isFinite(min) ? new Date(min).toISOString() : null };
+    };
     const methods = obj => {
       const names = new Set();
       try {
@@ -783,18 +820,26 @@ export async function probeLoad(maxChats) {
       try { kind = (chat.id?._serialized ?? '').split('@')[1] || 'other'; } catch { kind = 'other'; }
       const entry = { kind, before: snap(chat), attempts: [], chat_methods: methods(chat), msgs_methods: methods(chat.msgs) };
       if (out.loader) {
-        for (const [label, args] of [['chat,msgs', [chat, chat.msgs]], ['chat', [chat]]]) {
+        // Shapes in order: { chat } (current), (chat, msgs) and (chat) (older builds). After the
+        // first one that works, the same call runs once more: does a second call reach further back?
+        const shapes = [['options', () => [{ chat }]], ['chat,msgs', () => [chat, chat.msgs]], ['chat', () => [chat]]];
+        const attempt = async (label, args) => {
           let result = null;
           let error = null;
+          let returned = null;
           try {
             const r = await loader(...args);
             result = Array.isArray(r) ? `array:${r.length}` : r === null ? 'null' : typeof r;
+            if (Array.isArray(r)) returned = span(r);
           } catch (e) {
             try { error = String(e?.message ?? e).slice(0, 200); } catch { error = 'error'; }
           }
           const after = snap(chat);
-          entry.attempts.push({ args: label, result, error, after });
-          if (after.count > entry.before.count) break;
+          entry.attempts.push({ args: label, result, error, returned, after });
+          return !error && ((returned?.count ?? 0) > 0 || after.count > entry.before.count);
+        };
+        for (const [label, args] of shapes) {
+          if (await attempt(label, args())) { await attempt(`${label}#2`, args()); break; }
         }
       }
       out.chats.push(entry);

@@ -62,6 +62,9 @@ export function createWhatsAppWebEngine({
   let session = null;
   let targetId = null;
   let lastHeartbeat = 0;
+  // When this process last installed the page listener; null while it is not known to be running.
+  // Every message from then on reaches onMessage, so the coverage rule may count on it (reconcile.js).
+  let listenerSince = null;
   // Execution contexts whose origin is WhatsApp Web. The binding survives navigation, so a call
   // from any other context (another site in the tab, an extension world) is ignored.
   const trustedContexts = new Set();
@@ -81,6 +84,7 @@ export function createWhatsAppWebEngine({
     const s = session;
     session = null;
     targetId = null;
+    listenerSince = null;
     trustedContexts.clear();
     if (s) { try { s.close(); } catch { /* already closed */ } }
   }
@@ -116,8 +120,9 @@ export function createWhatsAppWebEngine({
   }
 
   async function install(s) {
+    listenerSince = null;
     const result = await evaluate(s, pageExpression(page.installListener, page.normalizeMessage, LISTENER_HEARTBEAT_MS));
-    if (result?.ok) lastHeartbeat = clock.now();
+    if (result?.ok) { lastHeartbeat = clock.now(); listenerSince = lastHeartbeat; }
     return result?.ok === true;
   }
 
@@ -173,7 +178,7 @@ export function createWhatsAppWebEngine({
         s.on('Runtime.executionContextDestroyed', p => trustedContexts.delete(p?.executionContextId));
         s.on('Runtime.executionContextsCleared', () => trustedContexts.clear());
         s.on('Runtime.bindingCalled', onBinding);
-        s.on('close', () => { if (session === s) { session = null; targetId = null; } });
+        s.on('close', () => { if (session === s) { session = null; targetId = null; listenerSince = null; } });
       }
       try {
         await s.call('Runtime.enable');
@@ -196,7 +201,7 @@ export function createWhatsAppWebEngine({
     async health() {
       const out = {
         chrome: 'ok', tab: 'ok', attached: false, store: false, listener: 'unavailable',
-        state: null, syncing: null, socket: null, version: null, account: null,
+        state: null, syncing: null, socket: null, version: null, account: null, listenerSince: null,
       };
       const targets = await targetsOrNull();
       if (!targets) return { ...out, chrome: 'unreachable', tab: 'missing' };
@@ -227,6 +232,7 @@ export function createWhatsAppWebEngine({
           if (ok) log({ level: 'info', event: 'listener_reinstalled', reason });
         }
         out.listener = ok ? 'store' : 'unavailable';
+        out.listenerSince = ok ? listenerSince : null;
       }
       return out;
     },

@@ -4,10 +4,12 @@
 
 ### Fixed
 - `status` and `doctor` no longer report a watcher as alive for up to 10 s after it stopped cleanly.
+- Loading older messages works on current WhatsApp Web builds, where `loadEarlierMsgs` takes `{ chat }` and returns the messages instead of adding them to the chat. Older builds' `(chat, msgs)` form is still used when the new one fails. Before this, every load failed, so any quiet chat raised a `coverage_gap`.
+- No `coverage_gap` is raised for a chat whose older messages cannot be loaded while the message listener has run without a break since a time already covered: the listener saw every message in the window. A listener re-installed after a page reload, and every catch-up after a reconnect, still raise the gap.
 
 ### Added
 - `coverage_gap` faults carry `detail.load`: per chat, the in-memory message count, the oldest time, the store's no-earlier flag, the number of load calls, and any loader error. There are no ids or message text.
-- `doctor --probe` adds `load`, a self-test of loading older messages for up to 3 recent chats that are not open. It never opens a chat, types or sends.
+- `doctor --probe` adds `load`, a self-test of loading older messages for up to 3 recent chats that are not open. It tries each call shape and repeats the one that works, to show whether a second call reaches further back. It never opens a chat, types or sends.
 - The watcher logs `listener_reinstalled` when it re-injects the message listener after a page reload or a heartbeat stall.
 
 ## 0.3.0

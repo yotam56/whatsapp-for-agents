@@ -214,7 +214,8 @@ test('loadMessages loads earlier messages until the cutoff is covered', async ()
   const chat = chatModel('1555000111@c.us');
   chat.msgs.models.push(msg({ id: 'N1', t: T }));
   let calls = 0;
-  const loader = async c => {
+  const loader = async c => { // an older build: (chat, msgs), fills chat.msgs
+    if (!c.msgs) throw new TypeError('older build');
     calls++;
     c.msgs.models.unshift(msg({ id: `E${calls}`, t: T - calls * 600 }));
     return [1];
@@ -230,7 +231,11 @@ test('loadMessages stops after the call limit and reports incomplete coverage', 
   const chat = chatModel('1555000111@c.us');
   chat.msgs.models.push(msg({ id: 'N1', t: T }));
   let calls = 0;
-  const loader = async c => { calls++; c.msgs.models.unshift(msg({ id: `E${calls}`, t: T - calls })); };
+  const loader = async c => {
+    if (!c.msgs) throw new TypeError('older build');
+    calls++;
+    c.msgs.models.unshift(msg({ id: `E${calls}`, t: T - calls }));
+  };
   setWindow({ ...storeWith({ chats: [chat] }), WAWebChatLoadMessages: { loadEarlierMsgs: loader } });
   const out = await loadMessages('1555000111@c.us', (T - 86_400) * 1000, normalizeMessage, 10);
   assert.equal(calls, 10);
@@ -246,7 +251,7 @@ test('loadMessages reports why loading stopped short, without ids or text', asyn
   assert.equal(out.complete, false);
   assert.deepEqual(out.diag, [{
     count: 1, oldest: new Date(T * 1000).toISOString(), no_earlier: false, calls: 1, loader: true,
-    stalled: false, error: 'not allowed for inactive chat',
+    shape: null, stalled: false, error: 'not allowed for inactive chat',
   }]);
   assert.doesNotMatch(JSON.stringify(out.diag), /1555000111|N1|secret/);
 
@@ -278,9 +283,57 @@ test('probeLoad tests the loader on recent non-active chats and reports no ids o
   const [first] = out.chats;
   assert.equal(first.before.count, 1);
   assert.equal(first.before.state.noEarlierMsgs, false);
-  assert.deepEqual(first.attempts.map(a => [a.args, a.after.count]), [['chat,msgs', 1], ['chat', 2]]);
-  assert.equal(first.attempts[1].after.oldest, new Date((T - 900) * 1000).toISOString());
+  assert.deepEqual(first.attempts.map(a => [a.args, a.after.count]),
+    [['options', 1], ['chat,msgs', 1], ['chat', 2], ['chat#2', 3]], 'the shape that works runs twice');
+  assert.equal(typeof first.attempts[0].error, 'string', 'the { chat } shape threw on this build');
+  assert.equal(first.attempts[2].after.oldest, new Date((T - 900) * 1000).toISOString());
   assert.doesNotMatch(JSON.stringify(out), /1555000|120363|N1|E1|secret/);
+});
+
+// Current WhatsApp Web: loadEarlierMsgs({ chat }) returns the next older batch and leaves chat.msgs alone.
+const optionsLoader = (batches, seen = []) => async arg => {
+  if (!arg || !('chat' in arg) || 'msgs' in arg) throw new TypeError("Cannot read properties of undefined (reading 'pendingInitialLoading')");
+  seen.push(arg.chat);
+  return batches.shift() ?? [];
+};
+
+test('loadMessages uses the { chat } loader and merges the messages it returns', async () => {
+  const chat = chatModel('1555000111@c.us');
+  chat.msgs.models.push(msg({ id: 'N1', t: T }));
+  const seen = [];
+  const loader = optionsLoader([[msg({ id: 'E1', t: T - 600 })], [msg({ id: 'E2', t: T - 1200 }), msg({ id: 'E3', t: T - 1800 })]], seen);
+  setWindow({ ...storeWith({ chats: [chat] }), WAWebChatLoadMessages: { loadEarlierMsgs: loader } });
+  const out = await loadMessages('1555000111@c.us', (T - 1500) * 1000, normalizeMessage, 10);
+  assert.equal(out.complete, true);
+  assert.deepEqual(out.messages.map(m => m.id), ['E2', 'E1', 'N1'], 'messages before the cutoff are dropped');
+  assert.deepEqual(seen, [chat, chat]);
+  assert.equal(out.diag[0].shape, 'options');
+  assert.equal(chat.msgs.models.length, 1, 'chat.msgs is never written');
+});
+
+test('loadMessages stops as stalled when the { chat } loader keeps returning the same batch', async () => {
+  const chat = chatModel('1555000111@c.us');
+  chat.msgs.models.push(msg({ id: 'N1', t: T }));
+  const batch = [msg({ id: 'E1', t: T - 600 })];
+  setWindow({ ...storeWith({ chats: [chat] }), WAWebChatLoadMessages: { loadEarlierMsgs: optionsLoader([batch, batch, batch]) } });
+  const out = await loadMessages('1555000111@c.us', (T - 3600) * 1000, normalizeMessage, 10);
+  assert.equal(out.complete, false);
+  assert.deepEqual(out.messages.map(m => m.id), ['E1', 'N1'], 'the first batch still counts');
+  assert.deepEqual([out.diag[0].calls, out.diag[0].stalled, out.diag[0].error], [2, true, null]);
+});
+
+test('probeLoad tries the { chat } shape first and calls it twice when it works', async () => {
+  const quiet = chatModel('1555000111@c.us', { t: T });
+  quiet.msgs.models.push(msg({ id: 'N1', t: T }));
+  const loader = optionsLoader([[msg({ id: 'E1', t: T - 600 })], [msg({ id: 'E2', t: T - 1200 })]]);
+  setWindow({ ...storeWith({ chats: [quiet] }), WAWebChatLoadMessages: { loadEarlierMsgs: loader } });
+  const out = await probeLoad(1);
+  const [entry] = out.chats;
+  assert.deepEqual(entry.attempts.map(a => [a.args, a.error, a.returned]), [
+    ['options', null, { count: 1, oldest: new Date((T - 600) * 1000).toISOString() }],
+    ['options#2', null, { count: 1, oldest: new Date((T - 1200) * 1000).toISOString() }],
+  ]);
+  assert.doesNotMatch(JSON.stringify(out), /1555000|N1|E1|E2/);
 });
 
 test('probeLoad refuses to run off WhatsApp Web', async () => {

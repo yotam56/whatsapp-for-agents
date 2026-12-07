@@ -195,7 +195,7 @@ test('health reads page state and re-installs a lost listener', async () => {
     store: true, state: 'CONNECTED', syncing: false, socket: { state: 'CONNECTED' }, version: '2.3000.1',
     account: { id: '1999000222@c.us', phone: '1999000222' }, listenerInstalled: installed,
   });
-  const { engine, logs } = setup({
+  const { engine, logs, clock } = setup({
     handler: (method, params) => {
       if (method !== 'Runtime.evaluate') return {};
       if (params.expression.startsWith('(function installListener')) { installs++; installed = true; return value({ ok: true }); }
@@ -204,15 +204,20 @@ test('health reads page state and re-installs a lost listener', async () => {
     },
   });
   await engine.attach();
+  const attachedAt = clock.now();
   assert.equal(installs, 1);
+  clock.advance(5000);
   const h = await engine.health();
   assert.deepEqual(h, {
     chrome: 'ok', tab: 'ok', attached: true, store: true, listener: 'store', state: 'CONNECTED', syncing: false,
     socket: { state: 'CONNECTED' }, version: '2.3000.1', account: { id: '1999000222@c.us', phone: '1999000222' },
+    listenerSince: attachedAt,
   });
   assert.equal(installs, 1);
   installed = false; // page reloaded
-  assert.equal((await engine.health()).listener, 'store');
+  const after = await engine.health();
+  assert.equal(after.listener, 'store');
+  assert.equal(after.listenerSince, clock.now(), 'a re-install restarts the listener clock');
   assert.equal(installs, 2);
   assert.deepEqual(logs.filter(l => l.event === 'listener_reinstalled'), [{ level: 'info', event: 'listener_reinstalled', reason: 'missing' }]);
 });

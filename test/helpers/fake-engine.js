@@ -36,6 +36,7 @@ export class FakeEngine {
     this.incomplete = new Set(); // chat ids whose loadMessages reports complete: false
     this.loadFails = new Set(); // chat ids whose loadMessages throws
     this.loadDiag = new Map(); // chat id -> diag array returned with an incomplete load
+    this.listenerSince = null; // health().listenerSince while attached: when the listener was installed
     this.sendScript = []; // outcomes, consumed in order (see send)
     this.sends = [];
     this.calls = { attach: 0, health: 0, listChats: [], loadMessages: [], ensureChrome: 0, close: 0 };
@@ -75,11 +76,11 @@ export class FakeEngine {
   async health() {
     this.calls.health++;
     const base = { chrome: 'ok', tab: 'ok', attached: false, store: false, listener: 'unavailable',
-      state: null, syncing: null, socket: null, version: null, account: null };
+      state: null, syncing: null, socket: null, version: null, account: null, listenerSince: null };
     if (this.view.chrome !== 'ok') return { ...base, chrome: 'unreachable', tab: 'missing' };
     if (this.view.tab !== 'ok') return { ...base, tab: this.view.tab };
     if (!this.attached) return base;
-    return { ...base, ...this.view, attached: true, account: this.account };
+    return { ...base, ...this.view, attached: true, account: this.account, listenerSince: this.listenerSince };
   }
 
   onMessage(cb) {
