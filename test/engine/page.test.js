@@ -256,9 +256,9 @@ test('loadMessages reports why loading stopped short, without ids or text', asyn
   assert.doesNotMatch(JSON.stringify(out.diag), /1555000111|N1|secret/);
 
   setWindow({ ...storeWith({ chats: [chat] }), WAWebChatLoadMessages: { loadEarlierMsgs: async () => [] } });
-  const stalled = await loadMessages('1555000111@c.us', (T - 600) * 1000, normalizeMessage, 10);
-  assert.equal(stalled.diag[0].stalled, true, 'a call that loads nothing is reported as stalled');
-  assert.equal(stalled.diag[0].error, null);
+  const ended = await loadMessages('1555000111@c.us', (T - 600) * 1000, normalizeMessage, 10);
+  assert.equal(ended.complete, true, 'an empty { chat } answer means the history is exhausted');
+  assert.deepEqual([ended.diag[0].no_earlier, ended.diag[0].stalled, ended.diag[0].error], [true, false, null]);
 });
 
 test('probeLoad tests the loader on recent non-active chats and reports no ids or text', async () => {
@@ -320,6 +320,17 @@ test('loadMessages stops as stalled when the { chat } loader keeps returning the
   assert.equal(out.complete, false);
   assert.deepEqual(out.messages.map(m => m.id), ['E1', 'N1'], 'the first batch still counts');
   assert.deepEqual([out.diag[0].calls, out.diag[0].stalled, out.diag[0].error], [2, true, null]);
+});
+
+test('loadMessages is complete when the { chat } loader answers nothing: the history is exhausted', async () => {
+  const chat = chatModel('1555000111@c.us');
+  chat.msgs.models.push(msg({ id: 'N1', t: T }));
+  const batch = [msg({ id: 'E1', t: T - 600 })];
+  setWindow({ ...storeWith({ chats: [chat] }), WAWebChatLoadMessages: { loadEarlierMsgs: optionsLoader([batch, null]) } });
+  const out = await loadMessages('1555000111@c.us', (T - 86_400) * 1000, normalizeMessage, 10);
+  assert.equal(out.complete, true);
+  assert.deepEqual(out.messages.map(m => m.id), ['E1', 'N1']);
+  assert.deepEqual([out.diag[0].calls, out.diag[0].no_earlier, out.diag[0].stalled], [2, true, false]);
 });
 
 test('probeLoad tries the { chat } shape first and calls it twice when it works', async () => {

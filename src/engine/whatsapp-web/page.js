@@ -310,7 +310,9 @@ export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
         }
         return min;
       };
-      const noEarlier = () => chat.msgs?.msgLoadState?.noEarlierMsgs === true;
+      // The { chat } loader answers nothing (null or []) once the chat's history is exhausted.
+      let ended = false;
+      const noEarlier = () => ended || chat.msgs?.msgLoadState?.noEarlierMsgs === true;
       const covered = () => oldest() <= sinceMs || noEarlier();
       let calls = 0;
       let error = null;
@@ -324,6 +326,7 @@ export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
           try { error = String(e?.message ?? e).slice(0, 200); } catch { error = 'error'; }
           break;
         }
+        if (shape === 'options' && !(Array.isArray(returned) && returned.length)) { ended = true; break; }
         if (Array.isArray(returned)) {
           for (const model of returned) {
             const key = keyOf(model);
