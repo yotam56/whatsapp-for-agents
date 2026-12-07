@@ -290,22 +290,35 @@ export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
       const noEarlier = () => chat.msgs?.msgLoadState?.noEarlierMsgs === true;
       const covered = () => oldest() <= sinceMs || noEarlier();
       let calls = 0;
+      let error = null;
+      let stalled = false;
       while (!covered() && calls < (maxCalls || 10) && typeof loader === 'function') {
         calls++;
         const before = modelsOf().length;
-        try { await loader(chat, chat.msgs); } catch { break; }
-        if (!covered() && modelsOf().length === before) break;
+        try { await loader(chat, chat.msgs); } catch (e) {
+          try { error = String(e?.message ?? e).slice(0, 200); } catch { error = 'error'; }
+          break;
+        }
+        if (!covered() && modelsOf().length === before) { stalled = true; break; }
       }
-      return { models: modelsOf(), complete: covered(), calls };
+      // Why coverage stopped where it did: counts and times only, never ids or text.
+      const first = oldest();
+      const diag = {
+        count: modelsOf().length, oldest: Number.isFinite(first) ? new Date(first).toISOString() : null,
+        no_earlier: noEarlier(), calls, loader: typeof loader === 'function', stalled, error,
+      };
+      return { models: modelsOf(), complete: covered(), calls, diag };
     };
     let complete = true;
     let calls = 0;
+    const diag = [];
     const seen = new Set();
     const models = [];
     for (const chat of chats) {
       const loaded = await loadOne(chat);
       complete = complete && loaded.complete;
       calls += loaded.calls;
+      diag.push(loaded.diag);
       for (const model of loaded.models) {
         const t = Number(model?.t);
         const id = model?.id?.id;
@@ -318,7 +331,7 @@ export async function loadMessages(chatId, sinceMs, normalize, maxCalls) {
       .sort((a, b) => Number(a.t) - Number(b.t))
       .map(model => { try { return normalize(model); } catch { return null; } })
       .filter(Boolean);
-    return { messages, complete, calls };
+    return { messages, complete, calls, diag };
   } catch {
     return { messages: [], complete: false, reason: 'load_failed' };
   }
@@ -714,4 +727,81 @@ export function probe() {
   report.counts = { chats: count(collections?.Chat), msgs: count(collections?.Msg) };
   try { report.listenerInstalled = window.__wfaListener?.active === true; } catch { /* none */ }
   return report;
+}
+
+// Load self-test for doctor --probe: does loadEarlierMsgs bring back older messages for a chat
+// that is not open? For the most recent chats other than the active one, it records the in-memory
+// message count and oldest time, calls the loader (with (chat, msgs), then with (chat) if nothing
+// loaded) and records the same again. It never opens a chat, types or sends, and it reports only
+// counts, times, the chat kind and method names: no ids and no message text.
+export async function probeLoad(maxChats) {
+  const out = { ran: false, loader: false, arity: null, chats: [], reason: null };
+  try {
+    if (window.location?.origin !== 'https://web.whatsapp.com') { out.reason = 'wrong_origin'; return out; }
+    let collections = null;
+    let loader = null;
+    try { collections = window.require('WAWebCollections'); } catch { /* store missing */ }
+    try { loader = window.require('WAWebChatLoadMessages')?.loadEarlierMsgs; } catch { loader = null; }
+    out.loader = typeof loader === 'function';
+    if (out.loader) out.arity = loader.length;
+    const all = collections?.Chat?.getModelsArray?.() ?? collections?.Chat?.models;
+    if (!Array.isArray(all)) { out.reason = 'no_chats'; return out; }
+    let active = null;
+    try { active = collections.Chat.getActive?.() ?? null; } catch { active = null; }
+    const picked = all.filter(c => c && c !== active && c.msgs)
+      .sort((a, b) => Number(b.t || 0) - Number(a.t || 0)).slice(0, maxChats || 3);
+    const snap = chat => {
+      let models = [];
+      try { models = chat.msgs?.getModelsArray?.() ?? chat.msgs?.models ?? []; } catch { models = []; }
+      if (!Array.isArray(models)) models = [];
+      let min = Infinity;
+      for (const m of models) { const t = Number(m?.t); if (Number.isFinite(t) && t > 0 && t * 1000 < min) min = t * 1000; }
+      const state = {};
+      try {
+        const ls = chat.msgs?.msgLoadState;
+        for (const key of ['noEarlierMsgs', 'isLoadingEarlierMsgs', 'contextLoaded', 'noLaterMsgs']) {
+          const v = ls?.[key];
+          state[key] = typeof v === 'boolean' ? v : null;
+        }
+        state.keys = ls && typeof ls === 'object' ? Object.keys(ls).slice(0, 20) : null;
+      } catch { /* none */ }
+      return { count: models.length, oldest: Number.isFinite(min) ? new Date(min).toISOString() : null, state };
+    };
+    const methods = obj => {
+      const names = new Set();
+      try {
+        for (let p = obj; p && p !== Object.prototype && names.size < 20; p = Object.getPrototypeOf(p)) {
+          for (const name of Object.getOwnPropertyNames(p)) {
+            try { if (/load|earlier/i.test(name) && typeof obj[name] === 'function') names.add(name); } catch { /* getter */ }
+          }
+        }
+      } catch { /* none */ }
+      return [...names].slice(0, 20);
+    };
+    for (const chat of picked) {
+      let kind = 'other';
+      try { kind = (chat.id?._serialized ?? '').split('@')[1] || 'other'; } catch { kind = 'other'; }
+      const entry = { kind, before: snap(chat), attempts: [], chat_methods: methods(chat), msgs_methods: methods(chat.msgs) };
+      if (out.loader) {
+        for (const [label, args] of [['chat,msgs', [chat, chat.msgs]], ['chat', [chat]]]) {
+          let result = null;
+          let error = null;
+          try {
+            const r = await loader(...args);
+            result = Array.isArray(r) ? `array:${r.length}` : r === null ? 'null' : typeof r;
+          } catch (e) {
+            try { error = String(e?.message ?? e).slice(0, 200); } catch { error = 'error'; }
+          }
+          const after = snap(chat);
+          entry.attempts.push({ args: label, result, error, after });
+          if (after.count > entry.before.count) break;
+        }
+      }
+      out.chats.push(entry);
+    }
+    out.ran = true;
+  } catch {
+    out.reason = 'probe_failed';
+  }
+  return out;
 }

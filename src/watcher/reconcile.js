@@ -83,7 +83,11 @@ async function scan(ctx, engine, { since, passStart, catchUp }) {
       continue;
     }
     collected.push(...result.messages);
-    if (!result.complete) gaps.push({ chat: chat.id, detail: { from: iso(since), to: iso(passStart) } });
+    if (!result.complete) {
+      const detail = { from: iso(since), to: iso(passStart) };
+      if (Array.isArray(result.diag)) detail.load = result.diag; // why loading stopped short
+      gaps.push({ chat: chat.id, detail });
+    }
   }
   collected.sort(byTimestamp);
   for (const msg of collected) ingestMessage(ctx, msg, { catchUp });

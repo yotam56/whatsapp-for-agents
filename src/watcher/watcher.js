@@ -362,6 +362,9 @@ export async function runWatcher({
   unsubscribe();
   attached = false;
   writeSnapshot('STOPPED', null, new Set());
+  // A stopped watcher is not alive: without this, status and doctor would trust the last
+  // heartbeat for up to 10 s after a clean stop.
+  guard('clear heartbeat', () => db.prepare("DELETE FROM meta WHERE key = 'heartbeat_at'").run());
   guard('release lock', () => releaseLock(db, lockToken));
   await watchdog?.stop();
   try { engine.close(); } catch { /* already closed */ }

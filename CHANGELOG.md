@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `status` and `doctor` no longer report a watcher as alive for up to 10 s after it stopped cleanly.
+
+### Added
+- `coverage_gap` faults carry `detail.load`: per chat, the in-memory message count, the oldest time, the store's no-earlier flag, the number of load calls, and any loader error. There are no ids or message text.
+- `doctor --probe` adds `load`, a self-test of loading older messages for up to 3 recent chats that are not open. It never opens a chat, types or sends.
+- The watcher logs `listener_reinstalled` when it re-injects the message listener after a page reload or a heartbeat stall.
+
 ## 0.3.0
 
 A rewrite for reliable wake, read and reply. **Breaking.**

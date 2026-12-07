@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  normalizeMessage, installListener, listChats, loadMessages, readState, sendViaComposer, probe, watchSocket,
+  normalizeMessage, installListener, listChats, loadMessages, readState, sendViaComposer, probe, probeLoad, watchSocket,
 } from '../../src/engine/whatsapp-web/page.js';
 
 // A Backbone-like collection, as WhatsApp Web's store exposes them.
@@ -235,6 +235,57 @@ test('loadMessages stops after the call limit and reports incomplete coverage', 
   const out = await loadMessages('1555000111@c.us', (T - 86_400) * 1000, normalizeMessage, 10);
   assert.equal(calls, 10);
   assert.equal(out.complete, false);
+});
+
+test('loadMessages reports why loading stopped short, without ids or text', async () => {
+  const chat = chatModel('1555000111@c.us');
+  chat.msgs.models.push(msg({ id: 'N1', t: T, body: 'secret' }));
+  const thrower = async () => { throw new Error('not allowed for inactive chat'); };
+  setWindow({ ...storeWith({ chats: [chat] }), WAWebChatLoadMessages: { loadEarlierMsgs: thrower } });
+  const out = await loadMessages('1555000111@c.us', (T - 600) * 1000, normalizeMessage, 10);
+  assert.equal(out.complete, false);
+  assert.deepEqual(out.diag, [{
+    count: 1, oldest: new Date(T * 1000).toISOString(), no_earlier: false, calls: 1, loader: true,
+    stalled: false, error: 'not allowed for inactive chat',
+  }]);
+  assert.doesNotMatch(JSON.stringify(out.diag), /1555000111|N1|secret/);
+
+  setWindow({ ...storeWith({ chats: [chat] }), WAWebChatLoadMessages: { loadEarlierMsgs: async () => [] } });
+  const stalled = await loadMessages('1555000111@c.us', (T - 600) * 1000, normalizeMessage, 10);
+  assert.equal(stalled.diag[0].stalled, true, 'a call that loads nothing is reported as stalled');
+  assert.equal(stalled.diag[0].error, null);
+});
+
+test('probeLoad tests the loader on recent non-active chats and reports no ids or text', async () => {
+  const active = chatModel('1555000999@c.us', { t: T + 100 });
+  const quiet = chatModel('1555000111@c.us', { t: T });
+  quiet.msgs.models.push(msg({ id: 'N1', t: T, body: 'secret' }));
+  quiet.msgs.msgLoadState = { noEarlierMsgs: false, isLoadingEarlierMsgs: false };
+  const group = chatModel('120363000000000001@g.us', { t: T - 50 });
+  const calls = [];
+  const loader = async (...args) => {
+    calls.push(args.length);
+    if (args.length === 1) { args[0].msgs.models.unshift(msg({ id: 'E1', t: T - 900 })); return [1]; }
+    return undefined; // the two-argument form loads nothing
+  };
+  const store = storeWith({ chats: [active, quiet, group] });
+  store.WAWebCollections.Chat.getActive = () => active;
+  setWindow({ ...store, WAWebChatLoadMessages: { loadEarlierMsgs: loader } });
+  const out = await probeLoad(3);
+  assert.equal(out.ran, true);
+  assert.equal(out.loader, true);
+  assert.deepEqual(out.chats.map(c => c.kind), ['c.us', 'g.us'], 'the active chat is skipped');
+  const [first] = out.chats;
+  assert.equal(first.before.count, 1);
+  assert.equal(first.before.state.noEarlierMsgs, false);
+  assert.deepEqual(first.attempts.map(a => [a.args, a.after.count]), [['chat,msgs', 1], ['chat', 2]]);
+  assert.equal(first.attempts[1].after.oldest, new Date((T - 900) * 1000).toISOString());
+  assert.doesNotMatch(JSON.stringify(out), /1555000|120363|N1|E1|secret/);
+});
+
+test('probeLoad refuses to run off WhatsApp Web', async () => {
+  setWindow(storeWith({ chats: [chatModel('1555000111@c.us')] }), { location: { origin: 'https://evil.example' } });
+  assert.deepEqual(await probeLoad(3), { ran: false, loader: false, arity: null, chats: [], reason: 'wrong_origin' });
 });
 
 test('loadMessages is complete when the chat has no earlier messages', async () => {

@@ -108,7 +108,7 @@ All output is JSON on stdout. Errors are `{"error":{"code","message","retryable"
 | `init [FILE]` | Write a private (0600) env template; never overwrites |
 | `watch` | Run the watcher (one per database) |
 | `status` | Health and recent events; exit 1 if unhealthy |
-| `doctor [--probe]` | Setup diagnostics with masked ids; `--probe` checks the store internals |
+| `doctor [--probe]` | Setup diagnostics with masked ids; `--probe` checks the store internals and test-loads older messages for up to 3 recent chats (counts and times only) |
 | `read EVENT_ID [--context N]` | The event plus the N earlier messages (default 20, max 100) |
 | `history CHAT_ID [--limit N] [--before MSG_ID]` | Last N messages (default 20, max 100) |
 | `reply EVENT_ID [--quote MSG_ID] [--idempotency-key K]` | Send stdin text to the event's chat |
@@ -180,7 +180,7 @@ Values in `--env-file` override the process environment. `GROKBOT_WEBHOOK_URL` a
 | `socket_disconnected`, `listener_unavailable` | No connection, or WhatsApp's internals changed (there is no DOM fallback) |
 | `webhook_failing` | Delivery failing for over 5 minutes, counting retries and events parked by a 3xx/4xx (detail: last HTTP status, parked count). Clears on the next 2xx |
 | `database_error` | Database writes failing for over a minute |
-| `coverage_gap` | A period could not be proven covered (chat id and range). Needs `resolve` |
+| `coverage_gap` | A period could not be proven covered (chat id, range, and `load`: why loading older messages stopped short). Needs `resolve` |
 | `send_unknown` | A send's outcome is unknown. Needs `resolve` after you check the phone |
 
 Conditions clear themselves when they end. `coverage_gap` and `send_unknown` clear only with `resolve ID`. Every fault and recovery is logged to stderr as a JSON line; `status` and the log are authoritative. Best effort, faults are also posted to the webhook with the same envelope (`object`, `type`, `engine`, `account`) and a `fault` object:

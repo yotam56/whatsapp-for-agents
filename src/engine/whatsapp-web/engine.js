@@ -8,7 +8,7 @@ import { normalizeText } from '../../ids.js';
 import {
   CDP_CALL_TIMEOUT_MS, CDP_LONG_CALL_TIMEOUT_MS, CHAT_OPEN_WAIT_MS, CHROME_RELAUNCH_MAX_MS,
   CHROME_RELAUNCH_MIN_MS, COMPOSER_READY_MS, ENGINE_POLL_MS, LISTENER_HEARTBEAT_MS, LISTENER_STALE_MS,
-  LOAD_EARLIER_MAX_CALLS, SEND_CONFIRM_MS, SEND_CONFIRM_POLL_MS,
+  LOAD_EARLIER_MAX_CALLS, PROBE_LOAD_CHATS, SEND_CONFIRM_MS, SEND_CONFIRM_POLL_MS,
 } from '../../constants.js';
 import { CdpSession, listTargets as defaultListTargets } from './cdp.js';
 import * as page from './page.js';
@@ -222,7 +222,9 @@ export function createWhatsAppWebEngine({
         // Re-inject after a reload (listener gone) or when heartbeats stopped arriving.
         let ok = state.listenerInstalled === true && clock.now() - lastHeartbeat <= LISTENER_STALE_MS;
         if (!ok) {
+          const reason = state.listenerInstalled === true ? 'heartbeat_stale' : 'missing';
           try { ok = await install(s); } catch { ok = false; }
+          if (ok) log({ level: 'info', event: 'listener_reinstalled', reason });
         }
         out.listener = ok ? 'store' : 'unavailable';
       }
@@ -244,7 +246,11 @@ export function createWhatsAppWebEngine({
       const result = await run(page.loadMessages, [chatId, sinceMs, page.normalizeMessage, LOAD_EARLIER_MAX_CALLS],
         { timeoutMs: CDP_LONG_CALL_TIMEOUT_MS, awaitPromise: true });
       if (!result || !Array.isArray(result.messages)) throw engineUnavailable('WhatsApp Web messages are unavailable.');
-      return { messages: result.messages, complete: result.complete === true };
+      const out = { messages: result.messages, complete: result.complete === true };
+      // Why a load stopped short, for the coverage_gap fault detail.
+      if (Array.isArray(result.diag)) out.diag = result.diag;
+      else if (typeof result.reason === 'string') out.diag = [{ reason: result.reason }];
+      return out;
     },
 
     async send({ chatId, text, quote = null } = {}) {
@@ -321,6 +327,13 @@ export function createWhatsAppWebEngine({
       }
       try {
         report.page = await evaluate(s, pageExpression(page.probe), { timeoutMs: CDP_LONG_CALL_TIMEOUT_MS });
+        // Separate call: a failing load test must not hide the capability report.
+        try {
+          report.load = await evaluate(s, pageExpression(page.probeLoad, PROBE_LOAD_CHATS),
+            { timeoutMs: CDP_LONG_CALL_TIMEOUT_MS, awaitPromise: true });
+        } catch (error) {
+          report.load = { ran: false, reason: error?.code || 'probe_failed' };
+        }
       } catch (error) {
         report.error = error?.code || 'probe_failed';
       } finally {

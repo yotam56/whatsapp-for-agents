@@ -35,6 +35,7 @@ export class FakeEngine {
     this.chats = new Map(); // id -> { id, name, type, messages: [] }
     this.incomplete = new Set(); // chat ids whose loadMessages reports complete: false
     this.loadFails = new Set(); // chat ids whose loadMessages throws
+    this.loadDiag = new Map(); // chat id -> diag array returned with an incomplete load
     this.sendScript = []; // outcomes, consumed in order (see send)
     this.sends = [];
     this.calls = { attach: 0, health: 0, listChats: [], loadMessages: [], ensureChrome: 0, close: 0 };
@@ -103,7 +104,9 @@ export class FakeEngine {
     const chat = this.chats.get(chatId);
     if (!chat) return { messages: [], complete: false };
     const messages = chat.messages.filter(m => Date.parse(m.timestamp) >= sinceMs);
-    return { messages: messages.map(m => structuredClone(m)), complete: !this.incomplete.has(chatId) };
+    const out = { messages: messages.map(m => structuredClone(m)), complete: !this.incomplete.has(chatId) };
+    if (this.loadDiag.has(chatId)) out.diag = this.loadDiag.get(chatId);
+    return out;
   }
 
   // Outcomes in sendScript, in order:

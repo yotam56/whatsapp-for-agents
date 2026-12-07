@@ -182,6 +182,18 @@ test('reconcile and catch-up do not advance while the socket is not connected or
   assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - 20 * MIN);
 });
 
+test('a coverage_gap carries the load diagnostics that explain it', async () => {
+  const t = watcherCtx();
+  setMeta(t.db, 'covered_until', BASE - 2 * 60 * MIN);
+  t.engine.store(message({ id: 'A', ts: BASE - 30 * MIN }));
+  t.engine.incomplete.add('1555000@c.us');
+  const diag = [{ count: 1, oldest: new Date(BASE - 30 * MIN).toISOString(), no_earlier: false, calls: 1, loader: true, stalled: true, error: null }];
+  t.engine.loadDiag.set('1555000@c.us', diag);
+  await runCatchUp(t.ctx, t.engine);
+  const [gap] = activeFaults(t.db);
+  assert.deepEqual(JSON.parse(gap.detail).load, diag);
+});
+
 test('catch-up does not scan or raise coverage_gap while the socket is down', async () => {
   const t = watcherCtx();
   setMeta(t.db, 'covered_until', BASE - 20 * MIN);

@@ -36,6 +36,7 @@ export const CDP_CONNECT_TIMEOUT_MS = 2500;
 export const CDP_CALL_TIMEOUT_MS = 2 * SECOND;
 export const CDP_LONG_CALL_TIMEOUT_MS = 30 * SECOND; // send phases and history loading
 export const LOAD_EARLIER_MAX_CALLS = 10;
+export const PROBE_LOAD_CHATS = 3; // doctor --probe load self-test: most recent non-active chats
 export const LISTENER_HEARTBEAT_MS = 5 * SECOND;
 export const LISTENER_STALE_MS = 15 * SECOND; // three missed heartbeats: re-install
 export const CHAT_OPEN_WAIT_MS = 3 * SECOND; // opened chat must become active within this
