@@ -182,6 +182,56 @@ test('reconcile and catch-up do not advance while the socket is not connected or
   assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - 20 * MIN);
 });
 
+test('a coverage_gap carries the load diagnostics that explain it', async () => {
+  const t = watcherCtx();
+  setMeta(t.db, 'covered_until', BASE - 2 * 60 * MIN);
+  t.engine.store(message({ id: 'A', ts: BASE - 30 * MIN }));
+  t.engine.incomplete.add('1555000@c.us');
+  const diag = [{ count: 1, oldest: new Date(BASE - 30 * MIN).toISOString(), no_earlier: false, calls: 1, loader: true, stalled: true, error: null }];
+  t.engine.loadDiag.set('1555000@c.us', diag);
+  await runCatchUp(t.ctx, t.engine);
+  const [gap] = activeFaults(t.db);
+  assert.deepEqual(JSON.parse(gap.detail).load, diag);
+});
+
+test('reconcile raises no gap for an unloadable chat while the listener ran since a covered time', async () => {
+  const t = watcherCtx();
+  const covered = BASE - OVERLAP_MS - 30_000; // the previous pass
+  setMeta(t.db, 'covered_until', covered);
+  setMeta(t.db, 'last_reconcile_at', BASE - 30_000);
+  t.engine.listenerSince = covered - 60 * MIN;
+  t.engine.store(message({ id: 'A', ts: BASE - 5 * MIN }));
+  t.engine.incomplete.add('1555000@c.us');
+  const result = await runReconcile(t.ctx, t.engine);
+  assert.equal(result.complete, true);
+  assert.deepEqual(activeFaults(t.db), []);
+  assert.equal(Number(getMeta(t.db, 'covered_until')), BASE - OVERLAP_MS);
+});
+
+test('reconcile still raises the gap when the listener was reinstalled inside the window', async () => {
+  const t = watcherCtx();
+  const covered = BASE - OVERLAP_MS - 30_000;
+  setMeta(t.db, 'covered_until', covered);
+  setMeta(t.db, 'last_reconcile_at', BASE - 30_000);
+  t.engine.listenerSince = BASE - 2 * MIN; // a page reload two minutes ago
+  t.engine.store(message({ id: 'A', ts: BASE - 1 * MIN }));
+  t.engine.incomplete.add('1555000@c.us');
+  await runReconcile(t.ctx, t.engine);
+  const [gap] = activeFaults(t.db);
+  assert.equal(gap?.code, 'coverage_gap');
+  assert.equal(gap.key, '1555000@c.us');
+});
+
+test('catch-up after an attach raises the gap: the new listener does not cover the outage', async () => {
+  const t = watcherCtx();
+  setMeta(t.db, 'covered_until', BASE - 2 * 60 * MIN);
+  t.engine.listenerSince = BASE - 1000;
+  t.engine.store(message({ id: 'A', ts: BASE - 30 * MIN }));
+  t.engine.incomplete.add('1555000@c.us');
+  await runCatchUp(t.ctx, t.engine);
+  assert.equal(activeFaults(t.db)[0]?.code, 'coverage_gap');
+});
+
 test('catch-up does not scan or raise coverage_gap while the socket is down', async () => {
   const t = watcherCtx();
   setMeta(t.db, 'covered_until', BASE - 20 * MIN);

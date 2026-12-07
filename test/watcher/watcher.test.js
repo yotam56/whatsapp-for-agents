@@ -57,6 +57,7 @@ test('heartbeat, health snapshot and lock are kept in meta', async () => {
   assert.equal(await w.stop('SIGINT'), 130);
   assert.equal(getMeta(w.db, 'watcher_lock'), null, 'lock released');
   assert.equal(JSON.parse(getMeta(w.db, 'health')).session, 'STOPPED');
+  assert.equal(getMeta(w.db, 'heartbeat_at'), null, 'a stopped watcher leaves no live heartbeat');
 });
 
 test('SIGTERM returns 143 and a second watcher is refused while the first runs', async () => {

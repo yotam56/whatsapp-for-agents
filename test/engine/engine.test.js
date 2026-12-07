@@ -195,7 +195,7 @@ test('health reads page state and re-installs a lost listener', async () => {
     store: true, state: 'CONNECTED', syncing: false, socket: { state: 'CONNECTED' }, version: '2.3000.1',
     account: { id: '1999000222@c.us', phone: '1999000222' }, listenerInstalled: installed,
   });
-  const { engine } = setup({
+  const { engine, logs, clock } = setup({
     handler: (method, params) => {
       if (method !== 'Runtime.evaluate') return {};
       if (params.expression.startsWith('(function installListener')) { installs++; installed = true; return value({ ok: true }); }
@@ -204,16 +204,22 @@ test('health reads page state and re-installs a lost listener', async () => {
     },
   });
   await engine.attach();
+  const attachedAt = clock.now();
   assert.equal(installs, 1);
+  clock.advance(5000);
   const h = await engine.health();
   assert.deepEqual(h, {
     chrome: 'ok', tab: 'ok', attached: true, store: true, listener: 'store', state: 'CONNECTED', syncing: false,
     socket: { state: 'CONNECTED' }, version: '2.3000.1', account: { id: '1999000222@c.us', phone: '1999000222' },
+    listenerSince: attachedAt,
   });
   assert.equal(installs, 1);
   installed = false; // page reloaded
-  assert.equal((await engine.health()).listener, 'store');
+  const after = await engine.health();
+  assert.equal(after.listener, 'store');
+  assert.equal(after.listenerSince, clock.now(), 'a re-install restarts the listener clock');
   assert.equal(installs, 2);
+  assert.deepEqual(logs.filter(l => l.event === 'listener_reinstalled'), [{ level: 'info', event: 'listener_reinstalled', reason: 'missing' }]);
 });
 
 test('health re-installs when listener heartbeats stop', async () => {
@@ -404,6 +410,42 @@ test('probe evaluates the probe function and never types or sends', async () => 
   assert.ok(!methods.includes('Input.insertText'));
   assert.ok(!session.calls.some(c => /sendViaComposer|installListener/.test(c.params?.expression ?? '')));
   assert.equal(session.closed, true); // the temporary probe session is closed
+});
+
+test('loadMessages passes the page load diagnostics through', async () => {
+  const diag = [{ count: 1, oldest: null, no_earlier: false, calls: 1, loader: true, stalled: true, error: null }];
+  let reply = { messages: [], complete: false, calls: 1, diag };
+  const { engine } = setup({
+    handler: pageHandler({}, { evaluate: params => (params.expression.startsWith('(async function loadMessages') ? value(reply) : value(null)) }),
+  });
+  await engine.attach();
+  assert.deepEqual(await engine.loadMessages('1555000111@c.us', 5), { messages: [], complete: false, diag });
+  reply = { messages: [], complete: false, reason: 'chat_not_found' };
+  assert.deepEqual(await engine.loadMessages('1555000111@c.us', 5),
+    { messages: [], complete: false, diag: [{ reason: 'chat_not_found' }] });
+});
+
+test('probe adds the load self-test, and a failing self-test keeps the capability report', async () => {
+  let loadReply = value({ ran: true, loader: true, arity: 2, chats: [], reason: null });
+  const { engine } = setup({
+    handler: (method, params) => {
+      if (method !== 'Runtime.evaluate') return {};
+      if (params.expression.startsWith('(function probe')) return value({ require: true });
+      if (params.expression.startsWith('(async function probeLoad')) {
+        assert.equal(params.awaitPromise, true);
+        assert.match(params.expression, /\(3\)$/);
+        return loadReply;
+      }
+      return {};
+    },
+  });
+  const out = await engine.probe();
+  assert.deepEqual(out.page, { require: true });
+  assert.deepEqual(out.load, { ran: true, loader: true, arity: 2, chats: [], reason: null });
+  loadReply = { exceptionDetails: { text: 'boom' } };
+  const failed = await engine.probe();
+  assert.deepEqual(failed.page, { require: true });
+  assert.equal(failed.load.ran, false);
 });
 
 test('probe reports an unreachable Chrome', async () => {

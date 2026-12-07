@@ -8,7 +8,7 @@ import { normalizeText } from '../../ids.js';
 import {
   CDP_CALL_TIMEOUT_MS, CDP_LONG_CALL_TIMEOUT_MS, CHAT_OPEN_WAIT_MS, CHROME_RELAUNCH_MAX_MS,
   CHROME_RELAUNCH_MIN_MS, COMPOSER_READY_MS, ENGINE_POLL_MS, LISTENER_HEARTBEAT_MS, LISTENER_STALE_MS,
-  LOAD_EARLIER_MAX_CALLS, SEND_CONFIRM_MS, SEND_CONFIRM_POLL_MS,
+  LOAD_EARLIER_MAX_CALLS, PROBE_LOAD_CHATS, SEND_CONFIRM_MS, SEND_CONFIRM_POLL_MS,
 } from '../../constants.js';
 import { CdpSession, listTargets as defaultListTargets } from './cdp.js';
 import * as page from './page.js';
@@ -62,6 +62,9 @@ export function createWhatsAppWebEngine({
   let session = null;
   let targetId = null;
   let lastHeartbeat = 0;
+  // When this process last installed the page listener; null while it is not known to be running.
+  // Every message from then on reaches onMessage, so the coverage rule may count on it (reconcile.js).
+  let listenerSince = null;
   // Execution contexts whose origin is WhatsApp Web. The binding survives navigation, so a call
   // from any other context (another site in the tab, an extension world) is ignored.
   const trustedContexts = new Set();
@@ -81,6 +84,7 @@ export function createWhatsAppWebEngine({
     const s = session;
     session = null;
     targetId = null;
+    listenerSince = null;
     trustedContexts.clear();
     if (s) { try { s.close(); } catch { /* already closed */ } }
   }
@@ -116,8 +120,9 @@ export function createWhatsAppWebEngine({
   }
 
   async function install(s) {
+    listenerSince = null;
     const result = await evaluate(s, pageExpression(page.installListener, page.normalizeMessage, LISTENER_HEARTBEAT_MS));
-    if (result?.ok) lastHeartbeat = clock.now();
+    if (result?.ok) { lastHeartbeat = clock.now(); listenerSince = lastHeartbeat; }
     return result?.ok === true;
   }
 
@@ -173,7 +178,7 @@ export function createWhatsAppWebEngine({
         s.on('Runtime.executionContextDestroyed', p => trustedContexts.delete(p?.executionContextId));
         s.on('Runtime.executionContextsCleared', () => trustedContexts.clear());
         s.on('Runtime.bindingCalled', onBinding);
-        s.on('close', () => { if (session === s) { session = null; targetId = null; } });
+        s.on('close', () => { if (session === s) { session = null; targetId = null; listenerSince = null; } });
       }
       try {
         await s.call('Runtime.enable');
@@ -196,7 +201,7 @@ export function createWhatsAppWebEngine({
     async health() {
       const out = {
         chrome: 'ok', tab: 'ok', attached: false, store: false, listener: 'unavailable',
-        state: null, syncing: null, socket: null, version: null, account: null,
+        state: null, syncing: null, socket: null, version: null, account: null, listenerSince: null,
       };
       const targets = await targetsOrNull();
       if (!targets) return { ...out, chrome: 'unreachable', tab: 'missing' };
@@ -222,9 +227,12 @@ export function createWhatsAppWebEngine({
         // Re-inject after a reload (listener gone) or when heartbeats stopped arriving.
         let ok = state.listenerInstalled === true && clock.now() - lastHeartbeat <= LISTENER_STALE_MS;
         if (!ok) {
+          const reason = state.listenerInstalled === true ? 'heartbeat_stale' : 'missing';
           try { ok = await install(s); } catch { ok = false; }
+          if (ok) log({ level: 'info', event: 'listener_reinstalled', reason });
         }
         out.listener = ok ? 'store' : 'unavailable';
+        out.listenerSince = ok ? listenerSince : null;
       }
       return out;
     },
@@ -244,7 +252,11 @@ export function createWhatsAppWebEngine({
       const result = await run(page.loadMessages, [chatId, sinceMs, page.normalizeMessage, LOAD_EARLIER_MAX_CALLS],
         { timeoutMs: CDP_LONG_CALL_TIMEOUT_MS, awaitPromise: true });
       if (!result || !Array.isArray(result.messages)) throw engineUnavailable('WhatsApp Web messages are unavailable.');
-      return { messages: result.messages, complete: result.complete === true };
+      const out = { messages: result.messages, complete: result.complete === true };
+      // Why a load stopped short, for the coverage_gap fault detail.
+      if (Array.isArray(result.diag)) out.diag = result.diag;
+      else if (typeof result.reason === 'string') out.diag = [{ reason: result.reason }];
+      return out;
     },
 
     async send({ chatId, text, quote = null } = {}) {
@@ -321,6 +333,13 @@ export function createWhatsAppWebEngine({
       }
       try {
         report.page = await evaluate(s, pageExpression(page.probe), { timeoutMs: CDP_LONG_CALL_TIMEOUT_MS });
+        // Separate call: a failing load test must not hide the capability report.
+        try {
+          report.load = await evaluate(s, pageExpression(page.probeLoad, PROBE_LOAD_CHATS),
+            { timeoutMs: CDP_LONG_CALL_TIMEOUT_MS, awaitPromise: true });
+        } catch (error) {
+          report.load = { ran: false, reason: error?.code || 'probe_failed' };
+        }
       } catch (error) {
         report.error = error?.code || 'probe_failed';
       } finally {
